@@ -1,0 +1,29 @@
+# Environment used for the AAU spur paper (Python 3.12). Versions are those of the run environment.
+# thalweg (formerly stream-membership)
+# commit 9ee9af6 on branch aau-spur-paper-version: the version used for the AAU spur paper
+thalweg @ git+https://github.com/ktavangar/thalweg.git@9ee9af692fe04eddcacd38e5232178ae998d5a91
+gala @ git+https://github.com/adrn/gala.git@d964a6c285b32ae8d52d7f573e4d586ffc456636
+# ugali (isochrones in notebook 1; install from https://github.com/DarkEnergySurvey/ugali)
+ugali
+
+jax==0.11.0
+jaxlib==0.11.0
+numpyro==0.21.0
+numpyro-ext==0.0.4
+flowjax==19.1.1
+equinox==0.13.8
+optax==0.2.8
+jax-cosmo==0.1.0
+numpy==2.4.6
+scipy==1.18.0
+astropy==8.0.1
+astroquery==0.4.12.dev10885
+astro-datalab==2.22.1
+galstreams==1.2.1
+isochrones==2.1
+pyia==1.4.1
+cloudpickle==3.1.2
+cmasher==1.9.0
+matplotlib==3.9.2
+ipython
+jupyter
