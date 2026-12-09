@@ -3,10 +3,10 @@
 Run with the pipeline environment:
 `~/Work/virtual_envs/.stream-env/bin/python make_all.py` (add `--recache` to rebuild `cache/`).
 No fit is rerun. Since 2026-12-06 the inputs and the output folder are set by the AAU_PAPER_* environment
-variables (see `paper_style.py`; defaults: the run in `aau/dr4_run`, the dense-lattice run in
-`aau/dr4_run_dense_offtrack`, DR3 data in `aau/dr3_run/data`, output to `aau/dr4_run/figures/paper/`).
-Notebook `aau/dr4_run/notebooks/7-spur_analysis_and_paper_figures.ipynb` sets them, writes the spur
-member lists and runs every figure into `aau/dr4_run/figures/paper/`. The numbers in the table below are
+variables (see `paper_style.py`; defaults: the run in `aau/dr4_run_fiducial`, the dense-lattice run in
+`aau/dr4_run_dense_offtrack`, DR3 data in `aau/dr3_run_fiducial/data`, output to `aau/dr4_run_fiducial/figures/paper/`).
+Notebook `aau/dr4_run_fiducial/notebooks/7-spur_analysis_and_paper_figures.ipynb` sets them, writes the spur
+member lists and runs every figure into `aau/dr4_run_fiducial/figures/paper/`. The numbers in the table below are
 from the December 3 spur run; the current values are printed by each script (and are in `captions.md`).
 `cache_model_products.py` rebuilds each run with `aau_results.load_run` and samples its
 saved Stage 4 guide (1000 draws) to get the sky densities and the posterior kinematics.

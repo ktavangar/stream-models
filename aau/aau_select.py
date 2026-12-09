@@ -398,8 +398,26 @@ def apply_rv_window(tbl, max_dev=None):
     return tbl
 
 
+def flow_exclude_mask(tbl, path=None):
+    """Stars inside the sky regions excluded from the CMD flow's training sample:
+    cfg.FLOW_EXCLUDE_FILE, an npz with phi1_edges, phi2_edges and a boolean `mask`
+    (n_phi1, n_phi2) in this pipeline's (phi1, phi2). All False if no file is set."""
+    path = getattr(cfg, "FLOW_EXCLUDE_FILE", None) if path is None else path
+    out = np.zeros(len(tbl), dtype=bool)
+    if not path:
+        return out
+    f = np.load(path)
+    e1, e2, m = f["phi1_edges"], f["phi2_edges"], np.asarray(f["mask"], bool)
+    x, y = np.asarray(tbl["phi1"], float), np.asarray(tbl["phi2"], float)
+    i = np.searchsorted(e1, x) - 1
+    j = np.searchsorted(e2, y) - 1
+    ok = (i >= 0) & (i < m.shape[0]) & (j >= 0) & (j < m.shape[1])
+    out[ok] = m[i[ok], j[ok]]
+    return out
+
+
 def build_dataset(tbl, which, iso_meta=None, cmd_shift=None, qso_prob_max="config", qso_cache_file="config",
-                  verbose=True):
+                  qso_cut="config", verbose=True):
     """
     which="gaia20p5": Gaia (DR4) stars with G < GAIA_GMAX (and a DES match), with PMs,
         inside the rough PM box and the CMD selection. This mirrors the 2025
@@ -422,7 +440,14 @@ def build_dataset(tbl, which, iso_meta=None, cmd_shift=None, qso_prob_max="confi
     None = no query and no cut. Every output table gets a `qso_prob` column (NaN for
     stars without a Gaia source_id or when the cut is off; 0 for Gaia stars not in the
     candidate table).
+
+    qso_cut: which quasar cut removes stars from run_data. "crf4": stars within
+    cfg.XMATCH_RADIUS_ARCSEC of a Gaia DR4 CRF4 source (aau_data.load_crf4, matched by
+    position); "dsc": qso_prob > qso_prob_max; None: no cut. "config" = cfg.QSO_CUT.
+    Every output table gets an `in_crf4` column when the CRF4 list is used.
     """
+    if qso_cut == "config":
+        qso_cut = getattr(cfg, "QSO_CUT", "dsc")
     if qso_prob_max == "config":
         qso_prob_max = getattr(cfg, "QSO_PROB_MAX", None)
     if qso_cache_file == "config":
@@ -464,26 +489,41 @@ def build_dataset(tbl, which, iso_meta=None, cmd_shift=None, qso_prob_max="confi
         q = aau_data.query_qso_prob(sid[cand], cache_file=qso_cache_file, verbose=verbose)
         lookup = dict(zip(np.asarray(q["source_id"], dtype=np.int64), np.asarray(q["qso_prob"], dtype=float)))
         qso_prob[cand] = [lookup.get(x, 0.0) for x in sid[cand]]
-        with np.errstate(invalid="ignore"):
-            is_qso = qso_prob > qso_prob_max
-        n_qso = int(np.sum(run & is_qso))
-        run &= ~is_qso
+        if qso_cut == "dsc":
+            with np.errstate(invalid="ignore"):
+                is_qso = qso_prob > qso_prob_max
+            n_qso = int(np.sum(run & is_qso))
+            run &= ~is_qso
     tbl["qso_prob"] = qso_prob
+    if qso_cut == "crf4":
+        import aau_data
+        in_crf4 = np.zeros(len(tbl), dtype=bool)
+        in_crf4[run] = aau_data.crf4_match(np.asarray(tbl["ra"])[run], np.asarray(tbl["dec"])[run],
+                                           aau_data.load_crf4(verbose=verbose))
+        tbl["in_crf4"] = in_crf4
+        n_qso = int(np.sum(in_crf4))
+        run &= ~in_crf4
+    elif qso_cut not in ("dsc", None):
+        raise ValueError(f"unknown qso_cut {qso_cut!r}")
 
     bkg = run & ~sky
     stream = run & sky & has_pm & pm_track_mask(tbl)
+    # training sample of the background CMD flow (notebook 3): bkg_data minus the sky
+    # regions in cfg.FLOW_EXCLUDE_FILE (stream overdensities off the corridor), if set
+    flow = bkg & ~flow_exclude_mask(tbl) if which == "full" else bkg
 
     out = {
         "which": which,
         "run_data": tbl[run],
         "bkg_data": tbl[bkg],
+        "flow_data": tbl[flow],
         "stream_data": tbl[stream],
         "config": {
             "PHI1_LIM": cfg.PHI1_LIM, "PHI2_LIM": cfg.PHI2_LIM, "RV_MAX_DEV": cfg.RV_MAX_DEV,
             "ON_SKY_HALF_WIDTH": cfg.ON_SKY_HALF_WIDTH, "PM_BOX": pm_box(),
             "maxmag": maxmag, "GAIA_GMAX": cfg.GAIA_GMAX,
             "CMD_SHIFT_MODE": cfg.CMD_SHIFT_MODE, "cmd_color_shift": dcolor, "cmd_mag_shift": dmag,
-            "QSO_PROB_MAX": qso_prob_max, "n_qso_removed": n_qso,
+            "QSO_CUT": qso_cut, "QSO_PROB_MAX": qso_prob_max, "n_qso_removed": n_qso,
             "iso_age_gyr": iso_meta.get("age_gyr"), "iso_feh": iso_meta.get("feh"),
             "distmod_coeffs": list(iso_meta["distmod_coeffs"]),
         },
@@ -493,7 +533,8 @@ def build_dataset(tbl, which, iso_meta=None, cmd_shift=None, qso_prob_max="confi
         print(f"[{which}] run: {run.sum()} ({np.sum(has_pm[run])} with PMs, "
               f"{np.isfinite(np.asarray(r['radial_velocity'], dtype=float)).sum()} with RVs) | "
               f"bkg: {bkg.sum()} | stream: {stream.sum()} | CMD shift colour {dcolor:+.3f}, mag {dmag:+.2f}"
-              + ("" if qso_prob_max is None else f" | quasar cut (P > {qso_prob_max:g}) removed {n_qso}"))
+              + ({"crf4": f" | quasar cut (CRF4) removed {n_qso}",
+                  "dsc": f" | quasar cut (DSC P > {qso_prob_max}) removed {n_qso}"}.get(qso_cut, "")))
     return out
 
 

@@ -14,8 +14,8 @@ stream-models/
   aau/                the AAU pipeline and paper
     aau_*.py          AAU configuration, data download/assembly, selection, isochrone, models, results
     static/           Li+21 AAU track (galstreams) and the GD-1 reference track used in one figure
-    dr4_run/          Gaia DR4 run: notebooks/ 0-7 (data/, svi_results/, figures/ are written here)
-    dr3_run/          Gaia DR3 run: notebooks/ 0-6, same code, only the Gaia release differs
+    dr4_run_fiducial/          Gaia DR4 run: notebooks/ 0-7 (data/, svi_results/, figures/ are written here)
+    dr3_run_fiducial/          Gaia DR3 run: notebooks/ 0-6, same code, only the Gaia release differs
     shared_raw/       DES DR2 and S5 downloads shared by both runs (written by notebook 0)
     paper_figures/    one script per paper figure, captions, shared style (paper_style.py)
     tests/            mock data for a run without network access
@@ -27,7 +27,7 @@ Data and run outputs are not in git (see `.gitignore`). They are rebuilt by the 
 ## Running
 
 1. Install the environment in `requirements.txt` (Python 3.12).
-2. For each run folder (`aau/dr4_run`, `aau/dr3_run`), run the notebooks in `<run>/notebooks/` in order:
+2. For each run folder (`aau/dr4_run_fiducial`, `aau/dr3_run_fiducial`), run the notebooks in `<run>/notebooks/` in order:
    - `0`: download (Gaia archive and Astro Data Lab; see `aau/README.md` for logins)
    - `1`: isochrone
    - `2`: combine and select
@@ -36,7 +36,7 @@ Data and run outputs are not in git (see `.gitignore`). They are rebuilt by the 
    - `5`, `6`: comparisons and post-fit analysis
 
    The notebooks find their run folder from their own location, and the Gaia release from the folder name.
-3. Run `aau/dr4_run/notebooks/7-spur_analysis_and_paper_figures.ipynb` to make the paper figures from the
+3. Run `aau/dr4_run_fiducial/notebooks/7-spur_analysis_and_paper_figures.ipynb` to make the paper figures from the
    DR4 run and the DR3 run. It needs `data/gd1_tbl_with_memb_prob.fits` for the GD-1 comparison figure.
 
 `aau/README.md` describes each pipeline step and the model, and `aau/paper_figures/README.md` the figures.

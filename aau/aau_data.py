@@ -4,11 +4,15 @@ Data download and assembly for the AAU pipeline.
 Steps (see notebooks/0-download_data.ipynb and 2-combine_and_select.ipynb):
 
 1. ``query_gaia_chunks``: Gaia (cfg.GAIA_RELEASE) astrometry + photometry in phi1 chunks of the
-   AAU frame (astroquery, same columns and ``parallax < 1`` cut as GD-1).
+   AAU frame (astroquery, same columns as GD-1). No parallax cut in the query: the
+   cut is applied after the crossmatch (step 3), so a DES star whose Gaia
+   counterpart is a nearby (parallax > 1 mas) source is removed instead of being
+   left unmatched, or matched to a fainter neighbour.
 2. ``query_des_chunks``: DES DR2 photometry in the same chunks (NOIRLab Astro
    Data Lab ``queryClient``, which you already use for DESI).
 3. ``build_combined_table``: DES star selection, dereddening, Gaia-DES
-   crossmatch, stream-frame coordinates and proper motions (with errors), and
+   crossmatch, the Gaia parallax cut (cfg.GAIA_PARALLAX_MAX/NSIG), stream-frame
+   coordinates and proper motions (with errors), and
    optional RVs. DES is the parent catalog: every star has (g0, r0); stars
    without Gaia astrometry get NaN proper motions, which the model treats as
    missing (ragged) data.
@@ -66,8 +70,7 @@ def _poly_string(c):
 GAIA_QUERY = """
 SELECT {cols}
 FROM {table}
-WHERE parallax < {plx_max} AND
-    CONTAINS(POINT('ICRS', ra, dec), POLYGON('ICRS', {poly})) = 1
+WHERE CONTAINS(POINT('ICRS', ra, dec), POLYGON('ICRS', {poly})) = 1
 """
 
 
@@ -91,7 +94,7 @@ def query_gaia_chunks(out_dir=cfg.RAW_DIR / "gaia", login_file="~/.gaia/archive.
             print(f"{fn.name} exists, skipping")
             continue
         q = GAIA_QUERY.format(
-            cols=", ".join(GAIA_COLUMNS), table=cfg.GAIA_SOURCE_TABLE, plx_max=cfg.GAIA_PARALLAX_MAX,
+            cols=", ".join(GAIA_COLUMNS), table=cfg.GAIA_SOURCE_TABLE,
             poly=_poly_string(chunk_corners(lo, hi)),
         )
         with warnings.catch_warnings():
@@ -293,6 +296,31 @@ def crossmatch_gaia(des, gaia, radius_arcsec=cfg.XMATCH_RADIUS_ARCSEC):
     return out
 
 
+def apply_parallax_cut(tbl, gaia, plx_max=cfg.GAIA_PARALLAX_MAX, nsig=cfg.GAIA_PARALLAX_NSIG):
+    """Remove DES stars whose matched Gaia source has parallax - nsig * parallax_error > plx_max (mas),
+    i.e. a parallax significantly above plx_max.
+
+    Stars without a Gaia match, or whose match has no parallax (2-parameter
+    solutions), are kept. The Gaia chunks must have been downloaded WITHOUT a
+    parallax cut (the query in GAIA_QUERY): older chunks made with
+    ``parallax < 1`` in the query have no nearby sources to match, so their DES
+    counterparts would survive as unmatched stars. That case is caught here."""
+    plx_all = np.asarray(np.ma.filled(gaia["parallax"], np.nan) if hasattr(gaia["parallax"], "mask")
+                         else gaia["parallax"], dtype=float)
+    if not np.any(plx_all >= 1.0):
+        raise RuntimeError(
+            f"no Gaia source in {cfg.RAW_DIR / 'gaia'} has parallax >= 1 mas: these chunks look like "
+            "they were downloaded with the old `parallax < 1` query cut. Move that folder aside and re-run "
+            "the Gaia download (notebook 0), which no longer cuts on parallax.")
+    plx = np.asarray(tbl["parallax"], dtype=float)
+    plx_err = np.asarray(tbl["parallax_error"], dtype=float)
+    bad = (np.asarray(tbl["in_gaia"], dtype=bool) & np.isfinite(plx) & np.isfinite(plx_err)
+           & (plx - nsig * plx_err > plx_max))
+    print(f"parallax cut: removed {bad.sum()} DES stars matched to Gaia sources with parallax - {nsig:g} sigma "
+          f"> {plx_max} mas ({np.isfinite(plx).sum() - bad.sum()} matched stars with a parallax kept)")
+    return tbl[~bad]
+
+
 def add_rvs(tbl, rv_file=cfg.RV_FILE, radius_arcsec=1.0):
     """Optional: attach external RVs (e.g. S5). Gaia DR3 RVs are used where no
     external RV exists (very few AAU stars are bright enough)."""
@@ -326,6 +354,7 @@ def build_combined_table(gaia_dir=cfg.RAW_DIR / "gaia", des_dir=cfg.RAW_DIR / "d
     des = clean_des(des_raw)
     print(f"DES after photometry cleaning: {len(des)}")
     tbl = crossmatch_gaia(des, gaia)
+    tbl = apply_parallax_cut(tbl, gaia)
 
     has_pm = tbl["in_gaia"] & np.isfinite(tbl["pmra"]) & np.isfinite(tbl["pmdec"])
     tbl = add_stream_coords(tbl, has_pm)
@@ -404,6 +433,63 @@ def query_qso_prob(source_ids, cache_file=None, login_file="~/.gaia/archive.logi
     if cache_file is not None:
         out.write(cache_file, overwrite=True)
     return out[np.isin(np.asarray(out["source_id"]), ids)]
+
+
+# -----------------------------------------------------------------------------
+# Gaia DR4 celestial reference frame (CRF4) quasars (added 2026-12-08). Matched by position,
+# so the DR3 run uses the same list (DR3 and DR4 source_ids are not guaranteed to agree).
+# -----------------------------------------------------------------------------
+CRF4_TABLE = "gaiadr4.gaia_crf4"
+CRF4_POS_TABLE = "gaiadr4.gaia_source"
+
+
+def query_crf4(out_file=cfg.CRF4_FILE, login_file="~/.gaia/archive.login", verbose=True):
+    """All CRF4 sources (in_crf4 true) in the AAU footprint, with their DR4 positions,
+    one query per phi1 chunk. Written to `out_file` (FITS); returns the table."""
+    from astroquery.gaia import Gaia
+
+    login_file = Path(login_file).expanduser()
+    if login_file.exists():
+        from astroquery.utils.tap.core import TapPlus
+        user, password = login_file.read_text().split()[:2]
+        TapPlus.login(Gaia, user=user, password=password)
+    rows = []
+    for lo, hi in iter_chunks():
+        q = (f"SELECT c.source_id, g.ra, g.dec, g.phot_g_mean_mag, c.source_category, c.in_crf3 "
+             f"FROM {CRF4_TABLE} AS c JOIN {CRF4_POS_TABLE} AS g ON g.source_id = c.source_id "
+             f"WHERE c.in_crf4 = 'true' AND "
+             f"CONTAINS(POINT('ICRS', g.ra, g.dec), POLYGON('ICRS', {_poly_string(chunk_corners(lo, hi))})) = 1")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = Gaia.launch_job_async(q, verbose=False).get_results()
+        if verbose:
+            print(f"  CRF4 chunk {lo:+05.1f}..{hi:+05.1f}: {len(res)} sources")
+        rows.append(res)
+    out = at.unique(at.vstack(rows, metadata_conflicts="silent"), keys="source_id")
+    Path(out_file).parent.mkdir(parents=True, exist_ok=True)
+    out.write(out_file, overwrite=True)
+    if verbose:
+        print(f"wrote {out_file}: {len(out)} CRF4 sources")
+    return out
+
+
+def load_crf4(crf4_file=cfg.CRF4_FILE, verbose=True):
+    """The CRF4 table of query_crf4, downloaded on first use."""
+    if not Path(crf4_file).exists():
+        return query_crf4(crf4_file, verbose=verbose)
+    return at.Table.read(crf4_file)
+
+
+def crf4_match(ra, dec, crf4, radius_arcsec=cfg.XMATCH_RADIUS_ARCSEC):
+    """True where (ra, dec) [deg] lies within radius_arcsec of a CRF4 source."""
+    ra = np.asarray(ra, dtype=float)
+    out = np.zeros(len(ra), dtype=bool)
+    if len(ra) == 0 or len(crf4) == 0:
+        return out
+    c = coord.SkyCoord(ra=ra * u.deg, dec=np.asarray(dec, dtype=float) * u.deg)
+    q = coord.SkyCoord(ra=np.asarray(crf4["ra"], dtype=float) * u.deg, dec=np.asarray(crf4["dec"], dtype=float) * u.deg)
+    _, sep, _ = c.match_to_catalog_sky(q)
+    return sep.arcsec < radius_arcsec
 
 
 def attach_qso_prob(datasets, qso, verbose=True):

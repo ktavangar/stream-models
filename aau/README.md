@@ -21,15 +21,15 @@ The pipeline code (`aau_*.py`) is shared; each Gaia release has its own run fold
 notebooks (0-6) and everything they write:
 
 ```
-aau/dr4_run/   notebooks/  data/  svi_results/  figures/   Gaia DR4 (gaiadr4.gaia_source, gaiadr4.qso_candidates)
-aau/dr3_run/   notebooks/  data/  svi_results/  figures/   Gaia DR3 (gaiadr3.gaia_source, gaiadr3.qso_candidates)
+aau/dr4_run_fiducial/   notebooks/  data/  svi_results/  figures/   Gaia DR4 (gaiadr4.gaia_source, gaiadr4.qso_candidates, gaiadr4.gaia_crf4)
+aau/dr3_run_fiducial/   notebooks/  data/  svi_results/  figures/   Gaia DR3 (gaiadr3.gaia_source, gaiadr3.qso_candidates, gaiadr4.gaia_crf4 by position)
 aau/shared_raw/            DES DR2 chunks and S5 tables, linked into each run's data/raw
 ```
 
 Open the notebooks from `<run>/notebooks`. Their first cell sets `AAU_WORK_DIR` to the run folder
 before importing `aau_config`, which then takes `GAIA_RELEASE` from the folder name ("dr3..." -> DR3,
 otherwise DR4; `AAU_GAIA_RELEASE` overrides). Scripts that import `aau_config` without setting
-`AAU_WORK_DIR` use `dr4_run`.
+`AAU_WORK_DIR` use `dr4_run_fiducial`.
 
 ## Folder layout
 
@@ -45,7 +45,7 @@ stream-models/
     aau_models.py           model construction on top of initialize_stream (with fixes, see below)
     aau_plots.py            thin wrapper around the shared scripts/svi_plots.py
     static/aau_track_li21.json   Li+21 frame and track (from galstreams)
-    dr4_run/ dr3_run/       one pipeline run per Gaia release: notebooks/0 ... 6, data/, svi_results/, figures/
+    dr4_run_fiducial/ dr3_run_fiducial/       one pipeline run per Gaia release: notebooks/0 ... 6, data/, svi_results/, figures/
     shared_raw/             DES and S5 downloads shared by both runs
     tests/make_mock_aau.py  mock data for a no-network test run
 ```
@@ -73,9 +73,9 @@ Run the notebooks from `aau/<run>/notebooks/` in order.
 
 | # | Notebook | What it does | Output |
 |---|---|---|---|
-| 0 | `0-download_data` | Gaia DR3 queries (2° chunks, async, `parallax < 1`, same columns as GD-1 plus `pmra_pmdec_corr`). DES DR2 queries through Data Lab (1° chunks, `extended_class_coadd <= 1`, `mag_auto_g < 24.2`). Includes a schema check and a one-chunk test first. | `data/raw/{gaia,des}/*.fits` |
-| 1 | `1-generate_isochrone` | MIST DECam g, r isochrone at [Fe/H] = −2.2 and 12.5 Gyr, trimmed to the monotonic MS→SGB→RGB branch. Also fits a degree-2 distance-modulus polynomial to the Li+21 distances. Needs internet the first time (MIST grids). | `data/aau_isochrone_decam.json` |
-| 2 | `2-combine_and_select` | Cleans DES (PSF mags, MAG_AUTO fallback, SFD dereddening with R_g = 3.186, R_r = 2.140) and crossmatches Gaia within 1″. Computes stream-frame PMs with propagated errors, then builds both data sets. Plots the footprint coverage and diagnostics. | `data/aau-gaia-des-combined.fits`, `data/aau_dataset_{gaia20p5,full}.pkl` |
+| 0 | `0-download_data` | Gaia queries (2° chunks, async, no parallax cut, same columns as GD-1 plus `pmra_pmdec_corr`). DES DR2 queries through Data Lab (1° chunks, `extended_class_coadd <= 1`, `mag_auto_g < 24.2`). Includes a schema check and a one-chunk test first. | `data/raw/{gaia,des}/*.fits` |
+| 1 | `1-generate_isochrone` | Dotter isochrone in DES g, r through ugali (`ISOCHRONE_MODEL = "dotter"`; "mist" is the alternative) at `ISO_FEH`, `ISO_AGE_GYR` ([Fe/H] = −2.2, 12.5 Gyr), trimmed to the monotonic MS→SGB→RGB branch. Also fits a degree-2 distance-modulus polynomial to the Li+21 distances. Needs internet the first time (MIST grids). | `data/aau_isochrone_decam.json` |
+| 2 | `2-combine_and_select` | Cleans DES (PSF mags, MAG_AUTO fallback, SFD dereddening with R_g = 3.186, R_r = 2.140) and crossmatches Gaia within 1″. Then removes DES stars matched to a Gaia source whose parallax is more than 2σ above 0.25 mas, i.e. ϖ − 2σ_ϖ > 0.25 (`GAIA_PARALLAX_MAX`, `GAIA_PARALLAX_NSIG`; unmatched stars and 2-parameter sources are kept). Computes stream-frame PMs with propagated errors, then builds both data sets. Plots the footprint coverage and diagnostics. | `data/aau-gaia-des-combined.fits`, `data/aau_dataset_{gaia20p5,full}.pkl` |
 | 3 | `3-pretrain_bkg_cmd_flow` | Trains the background CMD flow on the `full` bkg_data, using the same flow as GD-1 (MAF + RQ splines, L8_W50_D2). | `data/flow/aau_bkg_cmd_flow{.eqx,_meta.json}` |
 | 4a | `4a-svi_gaia_G20p5` | Stages 1–4 on the Gaia G<20.5 set. | `svi_results/gaia20p5/` |
 | 4b | `4b-svi_full_DES` | Stages 1–4 on the full DES set, with the CMD terms. | `svi_results/full/` |

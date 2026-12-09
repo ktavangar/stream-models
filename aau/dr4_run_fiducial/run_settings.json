@@ -1,0 +1,8 @@
+{
+  "_note": "Final run (Kiyan, 2026-12-08): low-rank guide (from the folder name), wide off-track kinematic prior, fitted-logistic DES selection function. Read by aau_config at import.",
+  "AAU_OFFTRACK_N_SIGMA": 5,
+  "AAU_OFFTRACK_SCALE_MAX": 5,
+  "AAU_OFFTRACK_KIN_AMP": 1,
+  "AAU_SELFN_MODE": "fit_logistic",
+  "AAU_GUIDE": "lowrank"
+}

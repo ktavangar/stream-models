@@ -26,17 +26,17 @@ HERE = Path(__file__).resolve().parent
 AAU = HERE.parent
 ROOT = AAU.parent
 # Inputs and outputs (2026-12-06: set by environment variables so a run folder's notebook 7
-# can make every figure from its own run; defaults = aau/dr4_run):
-#   AAU_PAPER_WORK        the DR4 full-DES run (data/, svi_results/)          [aau/dr4_run]
-#   AAU_PAPER_DR3_DATA    data/ of the DR3 run (Fig. 5, 6, 14)                   [aau/dr3_run/data]
-#   AAU_PAPER_WORK_DR3    the DR3 full-DES run, for its model density (Fig. 14)  [aau/dr3_run]
+# can make every figure from its own run; defaults = aau/dr4_run_fiducial):
+#   AAU_PAPER_WORK        the DR4 full-DES run (data/, svi_results/)          [aau/dr4_run_fiducial]
+#   AAU_PAPER_DR3_DATA    data/ of the DR3 run (Fig. 5, 6, 14)                   [aau/dr3_run_fiducial/data]
+#   AAU_PAPER_WORK_DR3    the DR3 full-DES run, for its model density (Fig. 14)  [aau/dr3_run_fiducial]
 #   AAU_PAPER_SPUR_DIR    spur_members.fits etc.                                [WORK/figures/paper/spur]
 #   AAU_PAPER_OUT         where the figures go                                 [WORK/figures/paper]
 #   AAU_PAPER_CACHE       model products (cache_model_products.py)              [OUT/cache]
 _env = lambda k, d: Path(os.environ[k]).expanduser() if os.environ.get(k) else d
-WORK = _env("AAU_PAPER_WORK", AAU / "dr4_run")
-DR3_DATA = _env("AAU_PAPER_DR3_DATA", AAU / "dr3_run" / "data")
-WORK_DR3 = _env("AAU_PAPER_WORK_DR3", AAU / "dr3_run")
+WORK = _env("AAU_PAPER_WORK", AAU / "dr4_run_fiducial")
+DR3_DATA = _env("AAU_PAPER_DR3_DATA", AAU / "dr3_run_fiducial" / "data")
+WORK_DR3 = _env("AAU_PAPER_WORK_DR3", AAU / "dr3_run_fiducial")
 OUT = _env("AAU_PAPER_OUT", WORK / "figures" / "paper")
 SPUR_DIR = _env("AAU_PAPER_SPUR_DIR", OUT / "spur")
 CACHE = _env("AAU_PAPER_CACHE", OUT / "cache")
@@ -51,8 +51,8 @@ TRACK = "k"
 P = 0.5
 
 # analysis windows (aau/_run_logs/spur_phi1_5p5.py, spur_counts.py)
-PHI1_WIN = (4.5, 6.8)           # phi1 window for spur / same-phi1 stream members
-SPUR_BOX = (4.5, 6.8, 0.4, 1.2)  # phi1 lo, hi, dphi2 lo, hi (above the fitted track)
+PHI1_WIN = (4.5, 7)           # phi1 window for spur / same-phi1 stream members
+SPUR_BOX = (4.5, 7, 0.4, 1.2)  # phi1 lo, hi, dphi2 lo, hi (above the fitted track)
 CONTROL_PHI1 = ((-1.0, 4.5), (7.0, 11.0))
 KINK = (-11.0, 1.5)
 
@@ -165,8 +165,8 @@ def load_full_run():
         (np.abs(d["r2"]) < 2 * np.hypot(trk["pm2_width"](x), d["e2"]) + 0.1)
     win = (x > PHI1_WIN[0]) & (x < PHI1_WIN[1])
     d["win"] = win
-    d["spur_mem"] = (d["po"] > P) & win & (d["dy"] > 0.3)
-    d["str_mem"] = (d["ps"] > P) & win
+    d["spur_mem"] = (d["po"]+d["ps"] > P) & win & (d["dy"] > 0.4)
+    d["str_mem"] = (d["po"]+d["ps"] > P) & win & (d["dy"] < 0.4)
     return d
 
 

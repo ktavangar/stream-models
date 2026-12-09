@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import json
 
+import re
+from pathlib import Path
+
 import numpy as np
 
 import aau_config as cfg
@@ -72,6 +75,13 @@ def generate_dotter(age_gyr=cfg.ISO_AGE_GYR, feh=cfg.ISO_FEH, alpha=cfg.ISO_ALPH
     initial_mass, _, actual_mass, mag_1, mag_2 = (np.asarray(a, dtype=float) for a in iso.sample(mass_steps=4e2))
     print(f"ugali Dotter: age={age_gyr} Gyr, [Fe/H]={feh}, z={z:.3e}, alpha={alpha}, "
           f"DM passed to ugali={dist_mod:.3f}, {len(mag_1)} points")
+    # ugali does not interpolate: it uses the nearest file of its (age, z) grid
+    fn = Path(getattr(iso, "filename", "") or "").name
+    m = re.match(r"iso_a([0-9.]+)_z([0-9.]+)\.dat", fn)
+    if m:
+        zg = float(m.group(2))
+        feh_g = -np.log10(((1 - y_p) / zg - (1 + c)) * zx_solar)
+        print(f"  ugali grid file used: {fn} -> age {float(m.group(1))} Gyr, z {zg:g} ([Fe/H] = {feh_g:.2f})")
     order = np.argsort(initial_mass, kind="stable")
     return initial_mass[order], mag_1[order], mag_2[order]
 

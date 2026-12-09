@@ -2,8 +2,8 @@
 Stage 4 fits (no fitting is done here: the runs are rebuilt with
 aau_results.load_run and the saved SVI guides are only evaluated / sampled).
 
-    python cache_model_products.py base     # paper_style.WORK        (AAU_PAPER_WORK, default aau/dr4_run)
-    python cache_model_products.py dr3      # paper_style.WORK_DR3    (AAU_PAPER_WORK_DR3, default aau/dr3_run; Fig. 14)
+    python cache_model_products.py base     # paper_style.WORK        (AAU_PAPER_WORK, default aau/dr4_run_fiducial)
+    python cache_model_products.py dr3      # paper_style.WORK_DR3    (AAU_PAPER_WORK_DR3, default aau/dr3_run_fiducial; Fig. 14)
 
 The run's config is chosen at import time from AAU_WORK_DIR / AAU_OFFTRACK_DENSITY,
 so each run is a separate process; make_all.py calls this script when a cache

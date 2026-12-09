@@ -1004,6 +1004,7 @@ def make_offtrack_model_component(
     phi2_track=None,
     max_track_dphi2=None,
     clip_loc_window=True,
+    exclude_locs=None,
 ):
     '''
     offtrack_dx: [offtrack_phi1_dx, offtrack_phi2_dx]
@@ -1161,6 +1162,10 @@ def make_offtrack_model_component(
         lattice itself (spacing, phase, node widths) is unchanged; only the
         far-off nodes are removed, so K shrinks and the offtrack density
         falls to ~0 beyond about max_track_dphi2 + one node width.
+    exclude_locs : array (n, 2), optional
+        (phi1, phi2) positions of lattice nodes to drop (after the
+        max_track_dphi2 cut), for fits without a given off-track feature
+        (no-feature model comparisons). Every position must match a node.
     clip_loc_window : bool
         If True (default), each node's kinematic loc window
         ``center_k +/- n_sigma * sigma_k`` (see `stream_track`) is clipped to
@@ -1262,6 +1267,17 @@ def make_offtrack_model_component(
         if not _band.any():
             raise ValueError("max_track_dphi2 removed every offtrack node.")
         offtrack_phi12_locs = jnp.asarray(_locs_np[:, _band])
+        K = offtrack_phi12_locs.shape[1]
+
+    if exclude_locs is not None:
+        # no-feature tests: drop the lattice nodes at these (phi1, phi2) positions (matched to 1e-6 deg)
+        _locs_np = np.asarray(offtrack_phi12_locs)
+        _ex = np.asarray(exclude_locs, dtype=float).reshape(-1, 2)
+        _hit = np.any((np.abs(_locs_np[0][:, None] - _ex[None, :, 0]) < 1e-6)
+                      & (np.abs(_locs_np[1][:, None] - _ex[None, :, 1]) < 1e-6), axis=1)
+        if _hit.sum() != len(_ex):
+            raise ValueError(f"exclude_locs: matched {_hit.sum()} of {len(_ex)} nodes")
+        offtrack_phi12_locs = jnp.asarray(_locs_np[:, ~_hit])
         K = offtrack_phi12_locs.shape[1]
 
     stream_track = stream_track if stream_track is not None else {}

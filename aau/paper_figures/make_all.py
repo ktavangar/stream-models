@@ -1,5 +1,5 @@
-"""Make all AAU spur paper figures (PDF + 200 dpi PNG in paper_style.OUT, default aau/dr4_run/figures/paper;
-see paper_style.py for the AAU_PAPER_* environment variables). Notebook 7 in aau/dr4_run does the same, cell by cell.
+"""Make all AAU spur paper figures (PDF + 200 dpi PNG in paper_style.OUT, default aau/dr4_run_fiducial/figures/paper;
+see paper_style.py for the AAU_PAPER_* environment variables). Notebook 7 in aau/dr4_run_fiducial does the same, cell by cell.
 
     ~/Work/virtual_envs/.stream-env/bin/python make_all.py [--recache]
 

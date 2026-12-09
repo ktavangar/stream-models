@@ -1,0 +1,8 @@
+{
+  "_note": "Final-run configuration (dr4_run_fiducial) on Gaia DR3 (release from the folder name), Kiyan 2026-12-08. Notebooks 2, 3, 4b, 6, 7. DR3 Gaia raw copied from ~/Work/gd1-dr3/aau/dr3_run/data/raw/gaia.",
+  "AAU_OFFTRACK_N_SIGMA": 5,
+  "AAU_OFFTRACK_SCALE_MAX": 5,
+  "AAU_OFFTRACK_KIN_AMP": 1,
+  "AAU_SELFN_MODE": "fit_logistic",
+  "AAU_GUIDE": "lowrank"
+}

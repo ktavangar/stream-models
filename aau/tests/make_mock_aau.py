@@ -133,6 +133,8 @@ def main(n_bkg=150_000, n_stream=8_000, n_spur=600):
     gaia["ra"] = c.ra.deg[idx] + off[0] / np.cos(np.deg2rad(c.dec.deg[idx]))
     gaia["dec"] = c.dec.deg[idx] + off[1]
     gaia["parallax"] = rng.normal(0.05, 0.2, len(idx))
+    near = rng.random(len(idx)) < 0.02  # a few nearby (parallax > 1 mas) sources for the post-crossmatch cut
+    gaia["parallax"][near] = rng.uniform(1.5, 10.0, near.sum())
     gaia["parallax_error"] = np.full(len(idx), 0.2)
     pe = gaia_pm_err(G[idx])
     gaia["pmra"] = c.pm_ra_cosdec.to_value(u.mas / u.yr)[idx] + rng.normal(0, pe)
@@ -150,7 +152,6 @@ def main(n_bkg=150_000, n_stream=8_000, n_spur=600):
     gaia["phot_bp_mean_mag"] = G[idx] + 0.3
     gaia["phot_rp_mean_mag"] = G[idx] - 0.5
     gaia["ruwe"] = np.ones(len(idx))
-    gaia = gaia[gaia["parallax"] < cfg.GAIA_PARALLAX_MAX]
 
     (cfg.RAW_DIR / "gaia").mkdir(parents=True, exist_ok=True)
     (cfg.RAW_DIR / "des").mkdir(parents=True, exist_ok=True)

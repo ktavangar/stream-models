@@ -264,11 +264,16 @@ def make_offtrack(stream_model, stream_params, data, coord_bounds, use_rv,
     coords = ("pm1", "pm2", "radial_velocity") if use_rv else ("pm1", "pm2")
     stream_track = init_stream.make_stream_track(stream_model, stream_params, coords=coords)
     d, b = _with_dummy_rv(data, coord_bounds)
+    excl = getattr(cfg, "OFFTRACK_EXCLUDE_NODES_FILE", None)
+    exclude_locs = None
+    if excl:  # no-feature test: drop the nodes listed in the file (cfg.OFFTRACK_EXCLUDE_NODES_FILE)
+        exclude_locs = np.asarray(np.load(excl)["locs"], float)
+        print(f"make_offtrack: excluding {len(exclude_locs)} nodes listed in {excl} (no-feature model)")
     off, locs = init_stream.make_offtrack_model_component(
         jnp.array(offtrack_dx), stream_model, b, data=d,
         stream_track=stream_track, track_min_sigma=track_min_sigma, n_sigma=n_sigma,
         phi2_track=lambda x: cfg.track_value(x, "phi2"), max_track_dphi2=max_track_dphi2,
-        track_scale_max_factor=track_scale_max_factor, **opts,
+        track_scale_max_factor=track_scale_max_factor, exclude_locs=exclude_locs, **opts,
     )
     if not use_rv:
         off = drop_coord(off, "radial_velocity")
@@ -455,14 +460,160 @@ def initial_contamination_fraction(estimate, lo=0.005, hi=0.5, default=0.05):
 # Selection function (dataset 2)
 # -----------------------------------------------------------------------------
 
+class FittedMagLimSelectionFunction:
+    """Logistic completeness with m_lim AND width tabulated on a (phi1, phi2) grid
+    (bilinear), times the sample's hard limits hard_min < mag < hard_max:
+
+        S = sigmoid((m_lim(phi1, phi2) - mag) / w(phi1, phi2)) * 1[hard_min < mag < hard_max]
+
+    Same interface as thalweg's MagLimSelectionFunction (phi1_nodes, phi2_nodes,
+    log_S, mlim, log_Z, mag_min/mag_max, width); IsochroneCMD._log_Z sees hard_min /
+    hard_max and integrates the step exactly (log_S_smooth inside the limits)."""
+
+    def __init__(self, phi1_nodes, phi2_nodes, mlim_grid, width_grid, hard_min=None, hard_max=None,
+                 mag_min=10.0, mag_max=30.0, info=None):
+        from thalweg.distributions.selection_function import _bilinear_interp
+        self._interp = _bilinear_interp
+        self.phi1_nodes = jnp.asarray(phi1_nodes, dtype=float)
+        self.phi2_nodes = jnp.asarray(phi2_nodes, dtype=float)
+        self.mlim_grid = jnp.asarray(mlim_grid, dtype=float)
+        self.width_grid = jnp.asarray(width_grid, dtype=float)
+        self.width = float(np.median(np.asarray(width_grid)))  # scalar summary (plots / printouts)
+        self.hard_min = None if hard_min is None else float(hard_min)
+        self.hard_max = None if hard_max is None else float(hard_max)
+        self.mag_min = jnp.asarray(mag_min if hard_min is None else hard_min, dtype=float)
+        self.mag_max = jnp.asarray(mag_max if hard_max is None else hard_max, dtype=float)
+        self.info = {} if info is None else info
+
+    def mlim(self, phi1, phi2):
+        return self._interp(self.phi1_nodes, self.phi2_nodes, self.mlim_grid, phi1, phi2)
+
+    def width_at(self, phi1, phi2):
+        return self._interp(self.phi1_nodes, self.phi2_nodes, self.width_grid, phi1, phi2)
+
+    def log_S_smooth(self, mag, phi1, phi2):
+        return jax.nn.log_sigmoid((self.mlim(phi1, phi2) - jnp.asarray(mag)) / self.width_at(phi1, phi2))
+
+    def log_S(self, mag, phi1, phi2):
+        mag = jnp.asarray(mag)
+        inside = jnp.ones(jnp.shape(mag), dtype=bool)
+        if self.hard_min is not None:
+            inside = inside & (mag > self.hard_min)
+        if self.hard_max is not None:
+            inside = inside & (mag < self.hard_max)
+        return jnp.where(inside, self.log_S_smooth(mag, phi1, phi2), -1e30)
+
+    def log_Z(self, phi1, phi2, mag_min=None, mag_max=None):
+        """log of int S dmag over [mag_min, mag_max] (defaults: the hard limits), closed form."""
+        lo = self.mag_min if mag_min is None else jnp.asarray(mag_min)
+        hi = self.mag_max if mag_max is None else jnp.asarray(mag_max)
+        m, w = self.mlim(phi1, phi2), self.width_at(phi1, phi2)
+        return jnp.log(w) + jnp.log(jax.nn.softplus((m - lo) / w) - jax.nn.softplus((m - hi) / w))
+
+
+def _fit_logistic_cut(g, lo, hi):
+    """ML fit of dN/dg ∝ exp(a (g - lo)) * sigmoid((m_lim - g) / w) on lo < g < hi.
+    Returns (a, m_lim, w, n)."""
+    from scipy.optimize import minimize
+    from scipy.special import log_expit
+    g = g[(g > lo) & (g < hi)]
+    grid = np.linspace(lo, hi, 2001)
+
+    def nll(th):
+        a, m, lw = th
+        w = np.exp(lw)
+        z = np.trapezoid(np.exp(a * (grid - lo) + log_expit((m - grid) / w)), grid)
+        return -(np.sum(a * (g - lo) + log_expit((m - g) / w)) - len(g) * np.log(z))
+
+    best = None
+    for m0 in (23.3, 23.7, 24.0, 24.4):
+        for w0 in (0.05, 0.15, 0.3):
+            r = minimize(nll, [0.5, m0, np.log(w0)], method="Nelder-Mead",
+                         options=dict(maxiter=4000, xatol=1e-4, fatol=1e-3))
+            if best is None or r.fun < best.fun:
+                best = r
+    a, m, lw = best.x
+    return float(a), float(m), float(np.exp(lw)), int(len(g))
+
+
+def fit_logistic_selection_function(tbl=None, phi1_bin=None, phi2_bin=None, mag_min_fit=None,
+                                    min_stars=None, hard_limits=None, cache=True, verbose=True):
+    """SELFN_MODE = "fit_logistic": fit m_lim and width per (phi1, phi2) cell to the g0
+    distribution of the whole downloaded DES catalog in the region (extinction-corrected,
+    before the g0 < MAXMAG_FULL cut); see the config comment. Cached in DATA_DIR."""
+    phi1_bin = cfg.SELFN_FIT_PHI1_BIN if phi1_bin is None else phi1_bin
+    phi2_bin = cfg.SELFN_FIT_PHI2_BIN if phi2_bin is None else phi2_bin
+    mag_min_fit = cfg.SELFN_FIT_MAG_MIN if mag_min_fit is None else mag_min_fit
+    min_stars = cfg.SELFN_FIT_MIN_STARS if min_stars is None else min_stars
+    hard_limits = cfg.SELFN_FIT_HARD_LIMITS if hard_limits is None else hard_limits
+    hard = (cfg.CMD_MINMAG, cfg.MAXMAG_FULL) if hard_limits else (None, None)
+    path = cfg.DATA_DIR / cfg.SELFN_FIT_FILE
+    key = np.array([phi1_bin, phi2_bin, mag_min_fit, min_stars, *cfg.PHI1_LIM, *cfg.PHI2_LIM], float)
+    if cache and path.exists():
+        f = np.load(path)
+        if f["key"].shape == key.shape and np.allclose(f["key"], key):
+            sf = FittedMagLimSelectionFunction(f["phi1_nodes"], f["phi2_nodes"], f["mlim"], f["width"],
+                                               hard_min=hard[0], hard_max=hard[1],
+                                               info={k: f[k] for k in f.files})
+            if verbose:
+                _print_fitted_selfn(sf, f"read {path.name}")
+            return sf
+    import aau_data as _data
+    import aau_select as _sel
+    if tbl is None:
+        tbl = _data.load_combined_table()
+    reg = np.asarray(_sel.region_mask(tbl), dtype=bool)
+    g = np.asarray(tbl["g_0"], dtype=float)[reg]
+    p1 = np.asarray(tbl["phi1"], dtype=float)[reg]
+    p2 = np.asarray(tbl["phi2"], dtype=float)[reg]
+    ok = np.isfinite(g)
+    g, p1, p2 = g[ok], p1[ok], p2[ok]
+    hi = float(g.max()) + 0.05
+    a0, m0, w0, n0 = _fit_logistic_cut(g, mag_min_fit, hi)
+    e1 = np.arange(cfg.PHI1_LIM[0], cfg.PHI1_LIM[1] + 1e-6, phi1_bin)
+    if e1[-1] < cfg.PHI1_LIM[1]:
+        e1 = np.append(e1, cfg.PHI1_LIM[1])
+    e2 = np.arange(cfg.PHI2_LIM[0], cfg.PHI2_LIM[1] + 1e-6, phi2_bin)
+    if e2[-1] < cfg.PHI2_LIM[1]:
+        e2 = np.append(e2, cfg.PHI2_LIM[1])
+    c1, c2 = 0.5 * (e1[:-1] + e1[1:]), 0.5 * (e2[:-1] + e2[1:])
+    mlim = np.full((len(c1), len(c2)), m0)
+    width = np.full((len(c1), len(c2)), w0)
+    nfit = np.zeros((len(c1), len(c2)), int)
+    for i in range(len(c1)):
+        for j in range(len(c2)):
+            k = (p1 >= e1[i]) & (p1 < e1[i + 1]) & (p2 >= e2[j]) & (p2 < e2[j + 1])
+            if (k & (g > mag_min_fit)).sum() >= min_stars:
+                _, mlim[i, j], width[i, j], nfit[i, j] = _fit_logistic_cut(g[k], mag_min_fit, hi)
+    info = dict(key=key, phi1_nodes=c1, phi2_nodes=c2, mlim=mlim, width=width, nfit=nfit,
+                global_fit=np.array([a0, m0, w0, n0]), fit_range=np.array([mag_min_fit, hi]))
+    np.savez(path, **info)
+    sf = FittedMagLimSelectionFunction(c1, c2, mlim, width, hard_min=hard[0], hard_max=hard[1], info=info)
+    if verbose:
+        _print_fitted_selfn(sf, f"fitted, wrote {path.name}")
+    return sf
+
+
+def _print_fitted_selfn(sf, how):
+    m, w = np.asarray(sf.mlim_grid), np.asarray(sf.width_grid)
+    gfit = sf.info.get("global_fit", [np.nan] * 4)
+    nfit = np.asarray(sf.info.get("nfit", np.zeros_like(m)))
+    print(f"selection function (fit_logistic, {how}): global m_lim {gfit[1]:.3f}, width {gfit[2]:.3f} "
+          f"({int(gfit[3]):,} stars); per cell ({(nfit > 0).sum()} of {m.size} fitted) m_lim "
+          f"[{m.min():.2f}, {m.max():.2f}], width [{w.min():.3f}, {w.max():.3f}]; hard limits "
+          f"{sf.hard_min} < g0 < {sf.hard_max}")
+
+
 def make_selection_function(data, mode=None, maxmag=None,
                             phi1_bin=None, phi2_bin=None,
                             quantile=None, width=None, min_stars=200,
-                            mag_key="PS_g"):
+                            mag_key="PS_g", ds_name=None):
     """MagLimSelectionFunction for the stream IsochroneCMD term.
 
     mode="hard_cut": m_lim = maxmag everywhere (the sample's own g0 cut, valid
         if DES is complete to that depth across the footprint).
+    mode="fit_logistic": m_lim and width fitted to the whole downloaded catalog (only for
+        ds_name == "full"; see fit_logistic_selection_function).
     mode="empirical": m_lim(phi1, phi2) = `quantile` of the observed g0 in each
         (phi1, phi2) cell, capped at maxmag (cells with < min_stars use the
         global value). This follows depth variations, unlike the GD-1 helper
@@ -470,6 +621,12 @@ def make_selection_function(data, mode=None, maxmag=None,
         with phi1.
     """
     mode = cfg.SELFN_MODE if mode is None else mode  # read cfg at call time (notebook autoreload)
+    if mode == "fit_logistic":
+        if ds_name == "full":
+            return fit_logistic_selection_function()
+        print(f"selection function: fit_logistic is for the full DES data set only "
+              f"(ds_name={ds_name!r}); using 'empirical'")
+        mode = "empirical"
     maxmag = cfg.MAXMAG_FULL if maxmag is None else maxmag  # read cfg at call time (notebook autoreload)
     phi1_bin = cfg.SELFN_PHI1_BIN if phi1_bin is None else phi1_bin  # read cfg at call time (notebook autoreload)
     phi2_bin = cfg.SELFN_PHI2_BIN if phi2_bin is None else phi2_bin  # read cfg at call time (notebook autoreload)

@@ -2,10 +2,11 @@
 each stream's spur, on the same physical scale.
 
 AAU: Stage 4 full-DES base run (Gaia DR4 + DES), members_full.fits, p_stream + p_off > 0.5;
-off-track members (p_off > 0.5) in the spur colour. GD-1: Tavangar & Price-Whelan (2025)
+spur members (paper_style spur_mem: p_stream + p_off > 0.5 in the spur region,
+PHI1_WIN and phi2 - track > 0.4 deg; with PMs, like the plotted members) in the spur colour. GD-1: Tavangar & Price-Whelan (2025)
 catalog, <repo>/data/gd1_tbl_with_memb_prob.fits, memb_prob > 0.5.
 Physical scale: each stream is projected at a single distance, its distance at the spur centre
-(AAU: the run's isochrone distance model at the spur, cache spur_dist, as in Fig. 3; GD-1: the Valluri+24 distance-modulus polynomial at
+(AAU: the Li+21 distance modulus at the spur centre, without the fitted dm_offset, as in Fig. 3; GD-1: the Valluri+24 distance-modulus polynomial at
 phi1 = -30). x = (phi1 - phi1_spur) d, y = phi2 d (small-angle), with equal kpc/inch in x and y
 and the same kpc spans in both panels; phi1 is the top axis of each panel."""
 import sys
@@ -36,16 +37,17 @@ def panel(ax, x, y, phi1c, d, trk, ylim_c, name, letter, spur=None, sub=None, li
     ax.scatter(X[w], Y[w], s=4, c="k", lw=0, rasterized=True)
     if sub is not None:
         ax.scatter(X[w & sub], Y[w & sub], s=9, c=ps.SPUR, marker="D", lw=0, zorder=3,
-                   label=r"$p_{\rm off}>0.5$")
+                   label="spur members")
     xs = np.linspace(phi1c + XSPAN[0] / k - 1, phi1c + XSPAN[1] / k + 1, 300)
     ax.plot((xs - phi1c) * k, trk(xs) * k, color=ps.STREAM, lw=0.8, ls="--", zorder=1)
     ax.set_xlim(*XSPAN)
     ax.set_ylim(ylim_c - YSPAN / 2, ylim_c + YSPAN / 2)
     # ax.set_aspect("equal")
+    ax.tick_params(axis="x", which="both", top=False)  # top axis shows phi1 only, no mirrored kpc ticks (Kiyan 2026-12-09)
     sec = ax.secondary_xaxis("top", functions=(lambda u: u / k + phi1c, lambda p: (p - phi1c) * k))
     sec.set_xlabel(ps.PHI1, fontsize=8, labelpad=2)
     sec.tick_params(labelsize=7, direction="in")
-    ax.text(0.985, 0.06, f"{name}, $d={d:.1f}$ kpc", transform=ax.transAxes, ha="right", va="bottom", fontsize=8,
+    ax.text(0.985, 0.06, f"{name}, $d={d+1e-2:.1f}$ kpc", transform=ax.transAxes, ha="right", va="bottom", fontsize=8,
             bbox=dict(fc="white", ec="none", alpha=0.85, pad=1.5))
     ps.panel_label(ax, letter, y=0.92)
     if spur is not None:
@@ -63,8 +65,13 @@ def main():
     import aau_config as cfg
     xa, ya = d["x"], d["y"]
     pa = d["ps"] + d["po"]
-    ma, oa = (pa > ps.P) & d['has'], (d["po"] > ps.P) & d['has'] & (d['x']<7)
-    da = float(ps.load_model("base")["spur_dist"])  # the run's distance model at the spur (as Fig. 3)
+    ma, oa = (pa > ps.P) & d['has'], d["spur_mem"] & d['has']  # p_stream + p_off > 0.5 in the spur region (Kiyan 2026-12-09)
+    # Li+21 distance at the spur centre: the notebook-1 distance-modulus polynomial without the fitted
+    # IsochroneCMD dm_offset, which is taken as an isochrone correction (as Fig. 3; Kiyan, 2026-12-09).
+    # ps.load_model("base")["spur_dist"] includes that offset (~1.1 kpc farther).
+    M = ps.load_model("base")
+    iso, _, sel = ps.isochrone_and_shift(d["ds"])
+    da = float(10 ** ((sel.distmod(float(M["spur_phi1c"]), iso) + 5) / 5) / 1e3)
 
     dg, g = gd1_distance(GD1_SPUR)
     t = at.Table.read(GD1_CAT)

@@ -78,7 +78,7 @@ def load_run(dataset, summary_path=None, verbose=True):
         stream_isochrone = init_stream.load_stream_isochrone(cfg.ISOCHRONE_FILE)
         # the stream_data selection function the run used (runs before 2026-12-06: the percentile proxy)
         selfn_stream = am.make_stream_selection_function(ds, stream_data, mode=summary.get("selfn_stream_mode", "percentile"))
-        selfn_run = am.make_selection_function(run_data)
+        selfn_run = am.make_selection_function(run_data, ds_name=dataset)
     else:
         cmd_flow = cmd_norm_stats = stream_isochrone = selfn_stream = selfn_run = None
 

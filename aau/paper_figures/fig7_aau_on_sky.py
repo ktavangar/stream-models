@@ -10,9 +10,11 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import PowerNorm, Normalize, LinearSegmentedColormap
 
 import paper_style as ps
+import aau_config as cfg
 
 XLIM, YLIM = (-23.0, 11.0), (-4, 3.5)
 P_MIN = 0.25
+BROAD_PHI1 = (-1.0, 4.0)  # panel (a): phi1 range where the stream broadens (arrow at its centre)
 # magma_r without its near-white end, so p = 0.25 stars stay visible on white
 PCMAP = "gray_r"#LinearSegmentedColormap.from_list("magma_r_cut", plt.get_cmap("magma_r")(np.linspace(0.18, 1.0, 256)))
 
@@ -58,7 +60,7 @@ def main():
     # (a) model density
     e1, e2 = M["phi1_edges"], M["phi2_edges"]
     D = M["dens_stream"] + M["dens_offtrack"]
-    im = ax_a.pcolormesh(e1, e2, D, cmap="Greys", norm=PowerNorm(0.75, vmin=0, vmax=np.percentile(D[D > 0], 99.7)),
+    im = ax_a.pcolormesh(e1, e2, D, cmap="Greys", norm=PowerNorm(0.66, vmin=0, vmax=np.percentile(D[D > 0], 99.7)),
                          rasterized=True)
     cb = fig.colorbar(im, ax=ax_a, pad=0.01, aspect=12)
     cb.set_label(r"stars deg$^{-2}$", fontsize=8)
@@ -66,6 +68,14 @@ def main():
     cb.ax.minorticks_off()
     sp1, sp2 = float(M["spur_phi1c"]), float(M["spur_phi2c"])
     ax_a.annotate("spur", xy=(sp1, sp2 + 0.25), xytext=(sp1, sp2 + 1.05), ha="center", va="bottom", fontsize=7.5,
+                  arrowprops=dict(arrowstyle="-|>", lw=0.6, color="k", shrinkA=1, shrinkB=1, mutation_scale=6))
+    kp1, kp2 = float(M["kink_phi1c"]), float(M["kink_phi2c"])
+    ax_a.annotate("kink", xy=(kp1, kp2 + 0.25), xytext=(kp1, kp2 + 1.05), ha="center", va="bottom", fontsize=7.5,
+                  arrowprops=dict(arrowstyle="-|>", lw=0.6, color="k", shrinkA=1, shrinkB=1, mutation_scale=6))
+    # the broadening: arrow at the centre of BROAD_PHI1, onto the upper edge of the stream there
+    b1 = 0.5 * sum(BROAD_PHI1)
+    b2 = float(cfg.track_value(b1, "phi2"))
+    ax_a.annotate("broadening", xy=(b1, b2 + 0.55), xytext=(b1, b2 + 1.35), ha="center", va="bottom", fontsize=7.5,
                   arrowprops=dict(arrowstyle="-|>", lw=0.6, color="k", shrinkA=1, shrinkB=1, mutation_scale=6))
     ax_a.set_ylabel(ps.PHI2)
     ax_a.tick_params(labelbottom=False)

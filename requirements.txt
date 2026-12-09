@@ -1,7 +1,7 @@
 # Environment used for the AAU spur paper (Python 3.12). Versions are those of the run environment.
 # thalweg (formerly stream-membership)
 # commit 9ee9af6 on branch aau-spur-paper-version: the version used for the AAU spur paper
-thalweg @ git+https://github.com/ktavangar/thalweg.git@9ee9af692fe04eddcacd38e5232178ae998d5a91
+thalweg @ git+https://github.com/ktavangar/thalweg.git@f91bafef44a2bce94cc43476723dbf34b05ac310
 gala @ git+https://github.com/adrn/gala.git@d964a6c285b32ae8d52d7f573e4d586ffc456636
 # ugali (isochrones in notebook 1; install from https://github.com/DarkEnergySurvey/ugali)
 ugali

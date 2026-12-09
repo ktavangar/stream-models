@@ -34,16 +34,39 @@ REPO_ROOT = AAU_DIR.parent
 GD1_ROOT = REPO_ROOT  # old name, kept for compatibility
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 
-# Run folders (2026-12-06): aau/dr4_run and aau/dr3_run each hold a full pipeline run
+# Run folders (2026-12-06): aau/dr4_run_fiducial and aau/dr3_run_fiducial each hold a full pipeline run
 # (notebooks/, data/, svi_results/, figures/). The notebooks set AAU_WORK_DIR to their
-# own run folder before importing this module; scripts default to dr4_run. Set
+# own run folder before importing this module; scripts default to dr4_run_fiducial. Set
 # AAU_WORK_DIR to put a run anywhere else (e.g. a mock-data test run).
-WORK_DIR = Path(os.environ.get("AAU_WORK_DIR", AAU_DIR / "dr4_run")).expanduser()
+WORK_DIR = Path(os.environ.get("AAU_WORK_DIR", AAU_DIR / "dr4_run_fiducial")).expanduser()
+# Per-run settings (e.g. aau/dr4_run_fiducial): a run folder may hold run_settings.json,
+# {"AAU_...": value}, applied as defaults for the AAU_* environment overrides below (an
+# environment variable that is already set wins). This keeps a run's settings with the run,
+# so every notebook (and aau_results.load_run) sees the same ones without exporting anything.
+RUN_SETTINGS_FILE = WORK_DIR / "run_settings.json"
+RUN_SETTINGS = {}
+if RUN_SETTINGS_FILE.exists():
+    with open(RUN_SETTINGS_FILE) as _f:
+        RUN_SETTINGS = {k: str(v) for k, v in json.load(_f).items() if not k.startswith("_")}
+    for _k, _v in RUN_SETTINGS.items():
+        os.environ.setdefault(_k, _v)
 # Gaia data release of this run: "dr3" if the work folder's name starts with "dr3",
 # else "dr4"; AAU_GAIA_RELEASE overrides. Sets the Gaia source and quasar tables queried
 # (aau_data) and the quasar cache file.
 GAIA_RELEASE = (os.environ.get("AAU_GAIA_RELEASE") or ("dr3" if WORK_DIR.name.lower().startswith("dr3") else "dr4")).lower()
 assert GAIA_RELEASE in ("dr3", "dr4"), GAIA_RELEASE
+# SVI guide of this run (notebooks 4a/4b): "lowrank" (AutoLowRankMultivariateNormal) if the
+# work folder's name contains "lowrank" (aau/dr4_run_lowrank, aau/dr3_run_lowrank), else
+# "normal" (AutoNormal, the main runs); AAU_GUIDE overrides. GUIDE_TAG goes in the fit file names.
+GUIDE = (os.environ.get("AAU_GUIDE") or ("lowrank" if "lowrank" in WORK_DIR.name.lower() else "normal")).lower()
+assert GUIDE in ("normal", "lowrank"), GUIDE
+GUIDE_TAG = {"normal": "auto_normal", "lowrank": "auto_lowrank"}[GUIDE]
+
+
+def guide_function():
+    """The numpyro autoguide class for GUIDE (imported lazily so this module stays light)."""
+    from numpyro.infer.autoguide import AutoLowRankMultivariateNormal, AutoNormal
+    return {"normal": AutoNormal, "lowrank": AutoLowRankMultivariateNormal}[GUIDE]
 GAIA_SOURCE_TABLE = f"gaia{GAIA_RELEASE}.gaia_source"
 GAIA_QSO_TABLE = f"gaia{GAIA_RELEASE}.qso_candidates"
 # DES photometry and S5 spectroscopy do not depend on the Gaia release: one copy in
@@ -194,6 +217,14 @@ DISTMOD_POLY_DEG = 2
 # On-sky half width of the "stream" corridor used for (a) the background gap
 # and (b) the initial stream_data selection. Li+21 width is sigma ~ 0.25 deg.
 ON_SKY_HALF_WIDTH = 0.5  # deg
+# Sky regions left out of the background CMD flow's training sample (aau_select.flow_exclude_mask;
+# notebook 2 writes ds["flow_data"], notebook 3 trains on it): None, or an npz with phi1_edges,
+# phi2_edges and a boolean mask. Set per run with AAU_FLOW_EXCLUDE_FILE (e.g. in run_settings.json).
+FLOW_EXCLUDE_FILE = os.environ.get("AAU_FLOW_EXCLUDE_FILE") or None
+# No-feature model tests (aau_models.make_offtrack): an npz with `locs` (n, 2) of off-track lattice nodes to
+# leave out of the Stage 4 off-track component, e.g. the spur nodes for a spur vs no-spur comparison
+# (aau/dr4_run_nospur). Set per run with AAU_OFFTRACK_EXCLUDE_NODES_FILE.
+OFFTRACK_EXCLUDE_NODES_FILE = os.environ.get("AAU_OFFTRACK_EXCLUDE_NODES_FILE") or None
 
 # Rough proper-motion box around the galstreams PM track (like cats.rough_pm_poly).
 PM_BOX_BUFFER = 2.0  # mas/yr
@@ -264,8 +295,13 @@ DES_R_R = 2.140
 DES_MAX_EXT_CLASS = 1
 XMATCH_RADIUS_ARCSEC = 1.0
 
-# Gaia query (same columns as the GD-1 pipeline)
-GAIA_PARALLAX_MAX = 1.0  # mas, same as GD-1 "parallax < 1"
+# Gaia parallax cut (changed 2026-12-08 from a plain parallax > 1 mas cut)
+# DES stars matched to a Gaia source with parallax - GAIA_PARALLAX_NSIG * parallax_error > GAIA_PARALLAX_MAX
+# are removed after the crossmatch (aau_data.apply_parallax_cut); the query itself has no parallax cut.
+# 0.25 mas = 4 kpc (AAU is at 21-28 kpc, parallax ~0.04 mas). The 2-sigma allowance keeps faint stars
+# whose parallax is only noisily large (the plain 1 mas cut removed ~50 likely members at g0 ~ 21).
+GAIA_PARALLAX_MAX = 0.25  # mas
+GAIA_PARALLAX_NSIG = 2.0
 
 # Optional radial velocities (e.g. S5). A FITS/CSV table with ra, dec, rv, rv_err
 # columns; set to None to skip. The RV coordinate is dropped from the model
@@ -280,6 +316,12 @@ RV_MAX_DEV = 200.0  # km/s; None = keep every RV
 # classprob_dsc_combmod_quasar exceeds QSO_PROB_MAX are dropped from run_data (and so from
 # bkg_data / stream_data). None = no query and no cut. Stars not in the candidate table count as 0.
 QSO_PROB_MAX = 0.5
+# Which quasar cut build_dataset applies (2026-12-08): "crf4" = drop stars within XMATCH_RADIUS_ARCSEC of a
+# Gaia DR4 CRF4 source (gaiadr4.gaia_crf4, in_crf4; matched by position, so the same list is used for the DR3
+# and DR4 runs); "dsc" = the classprob_dsc_combmod_quasar > QSO_PROB_MAX cut; None = no cut. The DSC
+# probability is still attached as the `qso_prob` column for reference when QSO_CACHE_FILE is set.
+QSO_CUT = "crf4"
+CRF4_FILE = SHARED_RAW_DIR / "gaiadr4_crf4.fits"  # CRF4 sources in the AAU footprint (aau_data.query_crf4)
 QSO_CACHE_FILE = DATA_DIR / f"gaia{GAIA_RELEASE}_qso_prob.fits"  # query results, reused on reruns
 MIN_RV_RUN = 50
 MIN_RV_STREAM = 10
@@ -292,6 +334,11 @@ MIN_RV_STREAM = 10
 # ~35 deg long, so everything is ~3x finer.
 BKG_KNOT_SPACINGS = [10, 10, 10, 10, 10]  # phi1, phi2, pm1, pm2, rv
 STREAM_KNOT_SPACINGS = [3, 3, 6, 6, 6]  # phi1, phi2, pm1, pm2, rv
+# AAU_STREAM_KNOT_SPACINGS="2,2,5,5,5" overrides (knot-spacing test runs, e.g. aau/dr4_run_knots2;
+# set it for every notebook of such a run, since notebooks 6/7 rebuild the model from it)
+if os.environ.get("AAU_STREAM_KNOT_SPACINGS"):
+    STREAM_KNOT_SPACINGS = [float(v) for v in os.environ["AAU_STREAM_KNOT_SPACINGS"].split(",")]
+    assert len(STREAM_KNOT_SPACINGS) == 5, STREAM_KNOT_SPACINGS
 N_MIXTURE = 2  # background pm1/pm2/rv mixture components
 STREAM_PHI2_SPLINE_K = 1  # set to 1 to let the phi2 track bend sharply at the kink
 
@@ -323,6 +370,16 @@ TRACK_MIN_SIGMA = {"pm1": 0.05, "pm2": 0.05, "radial_velocity": 2.0}
 # small (e.g. with the contamination component), which narrows the window.
 OFFTRACK_N_SIGMA = 3.0
 OFFTRACK_TRACK_SCALE_MAX_FACTOR = 3.0
+# Prior-sensitivity overrides (e.g. aau/dr4_run_wideprior; set them for every notebook of such a
+# run): AAU_OFFTRACK_N_SIGMA, AAU_OFFTRACK_SCALE_MAX (window / dispersion cap, in units of the
+# floored stream dispersion) and AAU_OFFTRACK_KIN_AMP (kinematic GP amplitude before the tanh;
+# default 1/OFFTRACK_N_SIGMA, i.e. ~Normal(0, sigma) offsets; 1 = nearly flat inside the window).
+if os.environ.get("AAU_OFFTRACK_N_SIGMA"):
+    OFFTRACK_N_SIGMA = float(os.environ["AAU_OFFTRACK_N_SIGMA"])
+if os.environ.get("AAU_OFFTRACK_SCALE_MAX"):
+    OFFTRACK_TRACK_SCALE_MAX_FACTOR = float(os.environ["AAU_OFFTRACK_SCALE_MAX"])
+if os.environ.get("AAU_OFFTRACK_KIN_AMP") and OFFTRACK_OPTS.get("kinematics_gp"):
+    OFFTRACK_OPTS["kinematics_gp_amplitude"] = float(os.environ["AAU_OFFTRACK_KIN_AMP"])
 
 # Contamination component (Stage 2; scripts/contamination.py, as for GD-1).
 # stream_data still holds background stars that pass the corridor + PM-track
@@ -340,17 +397,36 @@ CONTAM_PRIOR = (1.0, 1.0)
 CONTAM_SIDEBAND = (1.5, 3.5)
 
 NUM_STEPS = dict(bkg=5_000, stream=20_000, bkg_stream=1_000, full=10_000)
+if os.environ.get("AAU_MAX_STEPS"):  # cap every stage (quick test runs)
+    NUM_STEPS = {k: min(v, int(os.environ["AAU_MAX_STEPS"])) for k, v in NUM_STEPS.items()}
 # Stage 3: False = only mixture-probs free (component parameters frozen at their
 # Stage 1/2 fits); True = everything free, started from Stages 1/2. With
 # everything free, raise NUM_STEPS["bkg_stream"] to ~5-10k and check the loss.
 STAGE3_FREE_ALL = False
 
 # Selection function for dataset 2 (stream IsochroneCMD term)
-SELFN_MODE = "empirical"  # "empirical" (2D quantile of the data) or "hard_cut"
+SELFN_MODE = "empirical"  # "empirical" (2D quantile of the data), "hard_cut" or "fit_logistic"
 SELFN_PHI1_BIN = 3.0
 SELFN_PHI2_BIN = 2.5
 SELFN_QUANTILE = 0.98
 SELFN_WIDTH = 0.15  # mag
+# SELFN_MODE = "fit_logistic" (dataset "full" only; other data sets fall back to "empirical"):
+# fit S = sigmoid((m_lim - g0) / w) -- both m_lim and w free, per SELFN_FIT_PHI1_BIN x SELFN_FIT_PHI2_BIN
+# cell (cells with < SELFN_FIT_MIN_STARS stars fainter than SELFN_FIT_MAG_MIN use the global
+# fit) -- to the g0 distribution of the whole downloaded catalog in the region, after extinction
+# correction and before the g0 < MAXMAG_FULL cut, modelled as exp(a g0) x S above
+# SELFN_FIT_MAG_MIN. With SELFN_FIT_HARD_LIMITS the model's S is that logistic times the
+# sample's own hard limits CMD_MINMAG < g0 < MAXMAG_FULL, so the stream CMD normalization
+# Z(phi1) only counts magnitudes a star can have in the sample. The fit is cached in
+# DATA_DIR / SELFN_FIT_FILE.
+SELFN_FIT_PHI1_BIN = 2.0  # deg (fit_logistic cells; Kiyan 2026-12-08)
+SELFN_FIT_PHI2_BIN = 1.0  # deg
+SELFN_FIT_MAG_MIN = 22.0
+SELFN_FIT_MIN_STARS = 1500
+SELFN_FIT_HARD_LIMITS = True
+SELFN_FIT_FILE = "selfn_logistic_fit.npz"
+if os.environ.get("AAU_SELFN_MODE"):
+    SELFN_MODE = os.environ["AAU_SELFN_MODE"]
 # Stage 2 (stream_data) selection function. "gaia_completeness": the fraction of photometric-
 # survey stars (region + hard CMD cut, before any PM cut) that have a Gaia PM, vs g0, in phi1
 # bins of SELFN_STREAM_PHI1_BIN deg; the survey is the complete reference sample
