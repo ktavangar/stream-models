@@ -24,6 +24,20 @@ stream-models/
 
 Data and run outputs are not in git (see `.gitignore`). They are rebuilt by the notebooks.
 
+## Documentation
+
+The guides are in [`docs/`](docs/):
+
+- [overview.md](docs/overview.md): layout, and how the code relates to thalweg.
+- [pipeline.md](docs/pipeline.md): notebooks 0–7 step by step, with their inputs and outputs.
+- [stream-module-pattern.md](docs/stream-module-pattern.md): the per-stream modules
+  (`<stream>_config/_data/_select/_isochrone/_models/_results/_plots`), and how to add a new stream.
+- [scripts-reference.md](docs/scripts-reference.md): every module in `scripts/` and its public functions.
+  The functions have numpy-style docstrings.
+
+For the model classes and distributions, see the
+[thalweg documentation](https://github.com/ktavangar/thalweg/tree/main/docs).
+
 ## Running
 
 1. Install the environment in `requirements.txt` (Python 3.12).
@@ -39,4 +53,4 @@ Data and run outputs are not in git (see `.gitignore`). They are rebuilt by the 
 3. Run `aau/dr4_run_fiducial/notebooks/7-spur_analysis_and_paper_figures.ipynb` to make the paper figures from the
    DR4 run and the DR3 run. It needs `data/gd1_tbl_with_memb_prob.fits` for the GD-1 comparison figure.
 
-`aau/README.md` describes each pipeline step and the model, and `aau/paper_figures/README.md` the figures.
+`aau/README.md` describes the AAU pipeline and its choices in detail, and `aau/paper_figures/README.md` the figures.

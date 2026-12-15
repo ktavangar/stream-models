@@ -1,5 +1,10 @@
 # ATLAS–Aliqa Uma (AAU) stream-membership pipeline
 
+> The general guides are in [`../docs/`](../docs/). [pipeline.md](../docs/pipeline.md) covers the notebooks,
+> [stream-module-pattern.md](../docs/stream-module-pattern.md) the `aau_*.py` modules, and
+> [scripts-reference.md](../docs/scripts-reference.md) the shared code. This file covers the AAU-specific
+> choices and results.
+
 This folder runs the GD-1 stream-membership workflow on AAU. It fits two data
 sets with the same model code, so the comparison shows what the newer framework
 adds:
@@ -111,6 +116,12 @@ done
 
 I ran exactly this in the sandbox, and all six notebooks run end to end.
 Unset both variables for the real run.
+
+> **Note (since the 2026-12-06 run-folder change):** the notebooks set `AAU_WORK_DIR` from their own
+> location (`<run>/notebooks/..`), so they ignore an exported value, and they import the `aau_*` modules
+> from the folder above the run. So make the mock run a folder inside `aau/` (e.g. `aau/dr4_run_mock`, which
+> `.gitignore` already ignores): set `AAU_WORK_DIR` to it for `make_mock_aau.py`, copy the notebooks into
+> its `notebooks/`, and run them from there.
 
 I also ran the mock with the default step counts (`AAU_SMOKE_TEST=0`). Each
 data set took about 15–25 minutes on 4 CPU cores. The mock has a known answer,
