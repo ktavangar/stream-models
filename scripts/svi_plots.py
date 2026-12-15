@@ -1,13 +1,12 @@
-"""
-Post-fit plot helpers for the stream-membership SVI notebooks.
+"""Post-fit plot helpers for the SVI notebooks.
 
-Stream-agnostic: nothing here knows about GD-1 or AAU. Coordinate names,
-component names, the CMD bands and plot ranges are all arguments, with
-defaults that match the current pipeline (coords phi2/pm1/pm2/rv, CMD bands
-``initialize_stream.CMD_COORD``, components "stream" and "offtrack").
-
-Used directly by notebooks/CMD_Cut_and_Modeling_Pipeline/svi_runs_streamlined.ipynb
-and, through the thin wrapper aau/aau_plots.py, by the AAU notebooks.
+Stream-agnostic: coordinate names, component names, the CMD bands and plot
+ranges are arguments, with defaults that match the current pipelines
+(coordinates phi2/pm1/pm2/rv, CMD bands ``initialize_stream.CMD_COORD``,
+components ``"stream"`` and ``"offtrack"``). The stream pipelines use it
+through their ``<stream>_plots.py`` wrappers (e.g. ``aau/aau_plots.py``), which
+fill in stream-specific defaults. Most functions display the figure with
+``plt.show()`` and save it if ``savepath`` is given.
 """
 
 from __future__ import annotations
@@ -60,7 +59,7 @@ def _row_vmax(x, y, xgrid, ygrid, pct=99.5):
 
 
 def _ndata(data, coord):
-    """Number of stars measured in `coord` (ragged pm/rv have their own length)."""
+    """Count the stars measured in ``coord`` (ragged pm/rv have their own length)."""
     return len(data["phi1"]) if coord == "phi2" else len(data[coord])
 
 
@@ -79,7 +78,17 @@ def _component(mixture_model, name):
 # ---------------------------------------------------------------------------
 
 def plot_loss(svi_results, title="", ax=None):
-    """Negative ELBO vs step, zoomed on the second half of the run."""
+    """Plot the negative ELBO against step, zoomed on the second half of the run.
+
+    Parameters
+    ----------
+    svi_results : numpyro.infer.svi.SVIRunResult
+        The SVI result.
+    title : str, optional
+        Axes title (the final loss is appended).
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on.
+    """
     losses = np.asarray(svi_results.losses)
     if ax is None:
         _, ax = plt.subplots(figsize=(8, 3.5))
@@ -97,14 +106,36 @@ def plot_loss(svi_results, title="", ax=None):
 
 def plot_dmr(model, data, params, grids, coords=ALL_COORDS, title="", vmax=None,
              resid_frac=5.0, mask_polygon=None, savepath=None):
-    """Data | Model | Residual for each (phi1, coord) pair.
+    """Plot data, model and residual for each (phi1, coord) pair.
 
     Works for a single ModelComponent or a ComponentMixtureModel. Coordinates
-    missing from `data` or `grids` (e.g. no RV) are skipped.
-    vmax: None (99.5th percentile of the data histogram, per row), a number,
-    or a {coord: vmax} dict. The residual color range is +-vmax/resid_frac.
-    mask_polygon: (N, 2) phi1/phi2 vertices drawn over the phi2 row, e.g. the
-    stream corridor that a background-only fit excludes.
+    missing from ``data`` or ``grids`` (e.g. no RV) are skipped.
+
+    Parameters
+    ----------
+    model : thalweg.ModelComponent or thalweg.ComponentMixtureModel
+        The fitted model.
+    data : dict
+        Ragged data.
+    params : dict
+        Nested parameters of ``model``.
+    grids : dict
+        Bin edges per coordinate.
+    coords : sequence of str, optional
+        Coordinates (rows). Default phi2, pm1, pm2, radial_velocity.
+    title : str, optional
+        Figure title.
+    vmax : float or dict, optional
+        Colour scale: None (99.5th percentile of the data histogram, per row),
+        a number, or ``{coord: vmax}``. The residual range is
+        +/- ``vmax / resid_frac``.
+    resid_frac : float, optional
+        Default 5.
+    mask_polygon : array_like of shape (N, 2), optional
+        phi1/phi2 vertices drawn over the phi2 row, e.g. the corridor a
+        background-only fit excludes.
+    savepath : str or path-like, optional
+        Save the figure here.
     """
     coords = _present(coords, data, grids)
     x_data = {c: init_stream._coord_x(data, c) for c in coords}
@@ -145,9 +176,27 @@ def plot_dmr(model, data, params, grids, coords=ALL_COORDS, title="", vmax=None,
 
 
 def plot_shape_residuals(model, data, params, grids, coords=ALL_COORDS, title=""):
-    """Column-normalized (shape-only) residuals of p(coord | phi1), one panel
-    per coordinate. Uses the mixture or single-component version depending on
-    the model type (see initialization_helpers.plot_shape_only_residual)."""
+    """Plot column-normalized (shape-only) residuals of p(coord | phi1).
+
+    One panel per coordinate, using
+    ``initialization_helpers.plot_shape_only_residual`` or its mixture version
+    depending on the model.
+
+    Parameters
+    ----------
+    model : thalweg.ModelComponent or thalweg.ComponentMixtureModel
+        The fitted model.
+    data : dict
+        Ragged data.
+    params : dict
+        Parameters of ``model``.
+    grids : dict
+        Bin edges per coordinate.
+    coords : sequence of str, optional
+        Coordinates. Default phi2, pm1, pm2, radial_velocity.
+    title : str, optional
+        Figure title.
+    """
     coords = _present(coords, data, grids)
     # duck-typed rather than isinstance: after an autoreload of thalweg.model, objects built
     # before the reload are no longer instances of the reloaded ComponentMixtureModel class
@@ -163,8 +212,29 @@ def plot_shape_residuals(model, data, params, grids, coords=ALL_COORDS, title=""
 def plot_cmd_flow_check(cmd_flow, cmd_norm_stats, data, key, cmd_coord=CMD_COORD,
                         color_range=(-0.5, 1.5), mag_range=(12, 23), bins=100,
                         title="background CMD: data vs flow"):
-    """Hess diagrams of the background data, samples from the CMD flow
-    (conditioned on each star's phi1), and their difference."""
+    """Hess diagrams of the background data, CMD-flow samples and their difference.
+
+    The flow is sampled at each star's phi1.
+
+    Parameters
+    ----------
+    cmd_flow : flowjax distribution
+        Trained flow.
+    cmd_norm_stats : dict
+        Its standardization statistics.
+    data : dict
+        Background data with ``phi1`` and the two CMD magnitudes.
+    key : jax.Array
+        PRNG key.
+    cmd_coord : tuple of str, optional
+        Magnitude keys; colour = first - second. Default ``CMD_COORD``.
+    color_range, mag_range : tuple of float, optional
+        Histogram ranges. Defaults (-0.5, 1.5) and (12, 23).
+    bins : int, optional
+        Default 100.
+    title : str, optional
+        Figure title.
+    """
     from cmd_flow_density import CalibratedFlowDensity
 
     m1, m2 = cmd_coord
@@ -195,16 +265,42 @@ def plot_cmd_flow_check(cmd_flow, cmd_norm_stats, data, key, cmd_coord=CMD_COORD
 
 def plot_members(data, p_stream, coord_bounds, p_offtrack=None, cut=0.5, mag_max=None,
                  kin_coord="pm1", cmd_coord=CMD_COORD, title="", savepath=None, data_err=None):
-    """Likely members (p_stream [+ p_offtrack] > cut, optionally mag < mag_max)
-    on the sky, in (phi1, kin_coord) and in the CMD, plus the
-    membership-probability histograms. Returns the boolean `likely` mask.
+    """Plot likely members on the sky, against phi1 and in the CMD.
 
-    kin_coord : str or sequence of str
-        Kinematic coordinate(s) to plot against phi1, one row each (e.g.
-        ("pm1", "pm2")).
+    Likely members are stars with ``p_stream`` (+ ``p_offtrack``) > ``cut``,
+    optionally brighter than ``mag_max``. The figure also shows the
+    membership-probability histograms.
+
+    Parameters
+    ----------
+    data : dict
+        Ragged data.
+    p_stream : array_like
+        Stream membership probability per star.
+    coord_bounds : dict
+        Plot ranges.
+    p_offtrack : array_like, optional
+        Off-track membership probability, added to ``p_stream``.
+    cut : float, optional
+        Default 0.5.
+    mag_max : float, optional
+        Faint limit for the members shown.
+    kin_coord : str or sequence of str, optional
+        Kinematic coordinate(s) to plot against phi1, one row each. Default
+        ``"pm1"``.
+    cmd_coord : tuple of str, optional
+        Magnitude keys. Default ``CMD_COORD``.
+    title : str, optional
+        Figure title.
+    savepath : str or path-like, optional
+        Save the figure here.
     data_err : dict, optional
-        The err dict the model was fit with. When given, kinematic points get
-        their measurement error bars.
+        Errors used in the fit; adds error bars to the kinematic points.
+
+    Returns
+    -------
+    numpy.ndarray of bool
+        The ``likely`` mask.
     """
     p_stream = np.asarray(p_stream)
     p_mem = p_stream + (np.asarray(p_offtrack) if p_offtrack is not None else 0.0)
@@ -272,11 +368,33 @@ def plot_members(data, p_stream, coord_bounds, p_offtrack=None, cut=0.5, mag_max
 
 def plot_component_densities(mixture_model, params, data, grids, components=("stream", "offtrack"),
                              coords=ALL_COORDS, node_locs=None, node_component="offtrack", title=""):
-    """Each named component's density in every (phi1, coord) projection,
-    scaled by its fitted mixture weight (expected counts in `data`, so the
-    colors compare directly to plot_dmr's Model column). Columns are
-    components, rows are coordinates. `node_locs` (K, 2) are overplotted on
-    the phi2 panel of `node_component`."""
+    """Plot each component's density in every (phi1, coord) projection.
+
+    Densities are scaled by the fitted mixture weight (expected counts in
+    ``data``), so the colours compare directly with `plot_dmr`'s model column.
+    Columns are components, rows are coordinates.
+
+    Parameters
+    ----------
+    mixture_model : thalweg.ComponentMixtureModel
+        The fitted mixture.
+    params : dict
+        Nested parameters.
+    data : dict
+        Ragged data.
+    grids : dict
+        Bin edges per coordinate.
+    components : sequence of str, optional
+        Default ``("stream", "offtrack")``.
+    coords : sequence of str, optional
+        Default phi2, pm1, pm2, radial_velocity.
+    node_locs : array_like of shape (K, 2), optional
+        Off-track nodes, drawn on the phi2 panel of ``node_component``.
+    node_component : str, optional
+        Default ``"offtrack"``.
+    title : str, optional
+        Figure title.
+    """
     coords = _present(coords, data, grids)
     fig, axes = plt.subplots(len(coords), len(components), figsize=(9 * len(components), 3 * len(coords)),
                              sharex=True, squeeze=False, constrained_layout=True)
@@ -300,9 +418,30 @@ def plot_component_densities(mixture_model, params, data, grids, components=("st
 
 def plot_offtrack_summary(mixture_model, params, data, grids, node_locs=None, likely=None,
                           stream_name="stream", offtrack_name="offtrack", savepath=None):
-    """Paper-style figure in (phi1, phi2): the off-track density (top), and
-    stream + off-track with likely members overplotted (bottom), both scaled
-    by the fitted mixture weights."""
+    """Paper-style (phi1, phi2) figure of the off-track and stream densities.
+
+    Top: the off-track density. Bottom: stream + off-track with the likely
+    members. Both are scaled by the fitted mixture weights.
+
+    Parameters
+    ----------
+    mixture_model : thalweg.ComponentMixtureModel
+        The fitted mixture.
+    params : dict
+        Nested parameters.
+    data : dict
+        Ragged data.
+    grids : dict
+        Bin edges for phi1 and phi2.
+    node_locs : array_like of shape (K, 2), optional
+        Off-track nodes, drawn on the top panel.
+    likely : array_like of bool, optional
+        Members to draw on the bottom panel (e.g. from `plot_members`).
+    stream_name, offtrack_name : str, optional
+        Component names.
+    savepath : str or path-like, optional
+        Save the figure here.
+    """
     i_str, stream_model = _component(mixture_model, stream_name)
     i_off, off_model = _component(mixture_model, offtrack_name)
     n = len(data["phi1"])
@@ -345,9 +484,26 @@ def plot_offtrack_summary(mixture_model, params, data, grids, node_locs=None, li
 # ---------------------------------------------------------------------------
 
 def stream_track_on_grid(stream_model, stream_params, phi1_grid, coords=ALL_COORDS):
-    """Mean and width of the fitted stream track in each coordinate on a phi1
-    grid (from the TruncatedNormalSpline location / scale splines). Returns
-    {"phi1": grid, coord: loc, f"{coord}_width": scale}."""
+    """Mean and width of the fitted stream track in each coordinate on a phi1 grid.
+
+    From the ``TruncatedNormalSpline`` location and scale splines.
+
+    Parameters
+    ----------
+    stream_model : thalweg.ModelComponent
+        The stream component.
+    stream_params : dict
+        Its nested parameters.
+    phi1_grid : array_like
+        Where to evaluate.
+    coords : sequence of str, optional
+        Default phi2, pm1, pm2, radial_velocity.
+
+    Returns
+    -------
+    dict
+        ``{"phi1": grid, coord: loc, f"{coord}_width": scale}``.
+    """
     dists = stream_model.make_dists(stream_params)
     out = {"phi1": np.asarray(phi1_grid)}
     for c in coords:

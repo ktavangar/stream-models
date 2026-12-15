@@ -1,37 +1,40 @@
-"""
-Post-SVI analysis shared by the stream pipelines (GD-1, AAU): linear density,
-kinematic tracks with uncertainties, velocity dispersions, export and plots.
+"""Post-SVI analysis shared by the stream pipelines.
 
-Nothing here is stream specific. The functions take plain objects: the Stage 4
-mixture model, a flat dict of its numpyro parameters ("packed", as fitted),
-the cached SVI fits of each stage, and a distance (array or callable).
+Linear density, kinematic tracks with uncertainties, velocity dispersions,
+export and plots. Nothing here is stream specific: the functions take plain
+objects (the Stage 4 mixture model, a flat dict of its numpyro parameters
+("packed", as fitted), the cached SVI fits of each stage, and a distance as an
+array or callable).
 
 Uncertainties
 -------------
-Each parameter is sampled from the AutoNormal guide of the last stage in which
-it was free (`stream_param_samples`):
+Each parameter is sampled from the guide of the last stage in which it was
+free (`stream_param_samples`):
 
-* Stage 4 ("full"): stream:phi2:*, the off-track parameters and mixture-probs.
+* Stage 4 ("full"): ``stream:phi2:*``, the off-track parameters and
+  ``mixture-probs``.
 * Stage 3 ("bkg_stream"): only if it was fitted with everything free.
 * Stage 2 ("stream"): every other stream site (phi1 density, pm/RV tracks and
-  widths, IsochroneCMD nuisance parameters such as dm_offset).
+  widths, ``IsochroneCMD`` nuisance parameters such as ``dm_offset``).
 
-Samples from different stages are independent draws (as the mean-field guides
+Samples from different stages are independent draws (as mean-field guides
 assume anyway). The bands are the guide widths, which are usually too narrow,
 and are conditional on the parameters each later stage kept frozen.
 
 The widths are the intrinsic (error-deconvolved) stream dispersions, since the
 model convolves each component with the per-star errors.
 
-Typical use
------------
+Examples
+--------
+::
+
     fits = stage_fits_from_files(files, stage3_free_all)
     samples, source = stream_param_samples(fits, n=500)
     dens = linear_density(mm, packed, grids, n_run, samples=samples)
     tracks = kinematic_tracks(mm["stream"], params, phi1_grid, samples=samples)
     disp = velocity_dispersion(tracks, distance_kpc)
     save_tracks(prefix, tracks, disp, dens)
-    plot_summary(tracks, dens, disp, members=...)
+    plot_summary(tracks, dens, members=...)
 """
 
 from __future__ import annotations
@@ -76,18 +79,44 @@ DISP_LABELS = {
 # Cached fits and posterior samples
 # -----------------------------------------------------------------------------
 def load_fit(path):
-    """(svi_results, guide) from a pickle written by svi_helpers.save_svi_result."""
+    """Load a cached SVI fit.
+
+    Parameters
+    ----------
+    path : str or path-like
+        Pickle written by ``svi_helpers.save_svi_result``.
+
+    Returns
+    -------
+    svi_results : numpyro.infer.svi.SVIRunResult
+    guide : numpyro.infer.autoguide.AutoGuide
+    """
     with open(path, "rb") as f:
         d = cloudpickle.load(f)
     return d["svi_results"], d["guide"]
 
 
 def stage_fits_from_files(files, stage3_free_all=False, stream_name="stream"):
-    """Stages to sample from, latest first, as [(stage, path, prefixes)].
-    `files` maps "stream", "bkg_stream" and "full" to the cached fits.
-    prefixes=None keeps every site of that stage's guide; otherwise only sites
-    starting with one of the prefixes (so the Stage 2/3 mixture-probs and the
-    contamination component are skipped)."""
+    """Stages to sample from, latest first.
+
+    Parameters
+    ----------
+    files : dict
+        Maps ``"stream"``, ``"bkg_stream"`` and ``"full"`` to the cached fits.
+    stage3_free_all : bool, optional
+        Whether Stage 3 was fitted with every parameter free (then it is
+        included). Default False.
+    stream_name : str, optional
+        Name of the stream component. Default ``"stream"``.
+
+    Returns
+    -------
+    list of tuple
+        ``[(stage, path, prefixes)]``. ``prefixes=None`` keeps every site of the
+        stage's guide; otherwise only sites starting with one of the prefixes
+        (so the Stage 2/3 ``mixture-probs`` and the contamination component are
+        skipped).
+    """
     keep = (f"{stream_name}:",)
     fits = [("full", files["full"], None)]
     if stage3_free_all:
@@ -97,12 +126,28 @@ def stage_fits_from_files(files, stage3_free_all=False, stream_name="stream"):
 
 
 def stream_param_samples(stage_fits, n=500, seed=0, verbose=True):
-    """Posterior samples {numpyro site: (n, ...)}, each site taken from the
-    first stage in `stage_fits` (latest first) whose guide has it.
+    """Posterior samples of every site, each from the latest stage that has it.
 
-    stage_fits: [(stage, fit, prefixes)], where fit is a path to a cached fit
-    or an (svi_results, guide) tuple. See `stage_fits_from_files`.
-    Returns (samples, source), source = {site: stage}."""
+    Parameters
+    ----------
+    stage_fits : list of tuple
+        ``[(stage, fit, prefixes)]``, latest first, where ``fit`` is a path to a
+        cached fit or an ``(svi_results, guide)`` tuple; see
+        `stage_fits_from_files`.
+    n : int, optional
+        Number of samples. Default 500.
+    seed : int, optional
+        PRNG seed. Default 0.
+    verbose : bool, optional
+        Print how many sites come from each stage. Default True.
+
+    Returns
+    -------
+    samples : dict
+        ``{numpyro site: array of shape (n, ...)}``.
+    source : dict
+        ``{numpyro site: stage}``.
+    """
     key = jax.random.PRNGKey(seed)
     samples, source = {}, {}
     for i, (stage, fit, prefixes) in enumerate(stage_fits):
@@ -123,12 +168,29 @@ def stream_param_samples(stage_fits, n=500, seed=0, verbose=True):
 
 
 def n_samples(samples):
+    """Return the number of draws in a samples dict."""
     return len(next(iter(samples.values())))
 
 
 def params_for_sample(mm, packed, samples, i):
-    """Nested parameters of `mm` with sample i of `samples` substituted into
-    the flat `packed` parameters (sites not in `packed` are ignored)."""
+    """Nested parameters with one posterior draw substituted.
+
+    Parameters
+    ----------
+    mm : thalweg.ComponentMixtureModel
+        The mixture.
+    packed : dict
+        Flat numpyro parameters of ``mm``.
+    samples : dict
+        Samples from `stream_param_samples`.
+    i : int
+        Index of the draw. Sites not in ``packed`` are ignored.
+
+    Returns
+    -------
+    dict
+        Nested parameters of ``mm``.
+    """
     p = dict(packed)
     p.update({k: v[i] for k, v in samples.items() if k in packed})
     return mm.expand_numpyro_params(p)
@@ -147,7 +209,7 @@ def _component_names(mm):
 
 
 def _density_fn(mm, grids, n_run, components):
-    """jitted packed-params -> {component: stars/deg on the phi1 cell centers}."""
+    """Jitted function: packed parameters to ``{component: stars/deg}`` on the phi1 cell centres."""
     names = _component_names(mm)
     g = {"phi1": jnp.asarray(grids["phi1"]), "phi2": jnp.asarray(grids["phi2"])}
     dphi2 = jnp.diff(g["phi2"])
@@ -166,9 +228,28 @@ def _density_fn(mm, grids, n_run, components):
 
 
 def linear_density_once(mm, packed, grids, n_run, components=("stream", "offtrack")):
-    """Stars per degree of phi1 for each component,
-    N_run * f_comp * integral p(phi1, phi2) dphi2, at the phi1 cell centers.
-    `packed`: flat numpyro parameters of `mm`; `grids`: phi1 and phi2 cell edges."""
+    """Linear density of each component at one set of parameters.
+
+    ``N_run * f_comp * integral p(phi1, phi2) dphi2`` at the phi1 cell centres.
+
+    Parameters
+    ----------
+    mm : thalweg.ComponentMixtureModel
+        The mixture.
+    packed : dict
+        Flat numpyro parameters of ``mm``.
+    grids : dict
+        phi1 and phi2 cell edges.
+    n_run : int
+        Number of stars the mixture was fitted to.
+    components : sequence of str, optional
+        Default ``("stream", "offtrack")``.
+
+    Returns
+    -------
+    dict
+        ``{"phi1": centres, component: stars/deg}``.
+    """
     d = _density_fn(mm, grids, n_run, list(components))({k: jnp.asarray(v) for k, v in packed.items()})
     out = {"phi1": 0.5 * (np.asarray(grids["phi1"])[:-1] + np.asarray(grids["phi1"])[1:])}
     out.update({k: np.asarray(v) for k, v in d.items()})
@@ -176,10 +257,36 @@ def linear_density_once(mm, packed, grids, n_run, components=("stream", "offtrac
 
 
 def linear_density(mm, packed, grids, n_run, samples=None, n_draws=200, components=("stream", "offtrack")):
-    """Linear density (stars/deg) at the fitted parameters ("best"), plus the
-    16/50/84 percentiles over `n_draws` posterior samples if given.
-    N_run is the number of stars the mixture was fitted to, so the density is
-    of stars that pass the selection (not completeness corrected)."""
+    """Linear density (stars/deg) at the fitted parameters, with posterior bands.
+
+    ``N_run`` is the number of stars the mixture was fitted to, so this is the
+    density of stars that pass the selection (not completeness corrected).
+
+    Parameters
+    ----------
+    mm : thalweg.ComponentMixtureModel
+        The mixture.
+    packed : dict
+        Flat numpyro parameters of ``mm``.
+    grids : dict
+        phi1 and phi2 cell edges.
+    n_run : int
+        Number of stars the mixture was fitted to.
+    samples : dict, optional
+        Samples from `stream_param_samples`; if given, percentiles are added.
+    n_draws : int, optional
+        Largest number of draws to evaluate. Default 200.
+    components : sequence of str, optional
+        Default ``("stream", "offtrack")``; components not in ``mm`` are
+        skipped.
+
+    Returns
+    -------
+    dict
+        ``"phi1"`` (cell centres), ``"best"`` (``{component: density}`` plus
+        ``"total"``), and with samples ``"pct"`` (16/50/84 percentiles as
+        ``{"lo", "med", "hi"}``) and ``"draws"``.
+    """
     components = [c for c in components if c in _component_names(mm)]
     base = {k: jnp.asarray(v) for k, v in packed.items()}
     f = _density_fn(mm, grids, n_run, components)
@@ -204,8 +311,11 @@ def linear_density(mm, packed, grids, n_run, samples=None, n_draws=200, componen
 # Kinematic tracks and dispersions
 # -----------------------------------------------------------------------------
 def _track_evaluator(stream_model, coord, x):
-    """jit+vmap of init_stream.make_stream_track for one coordinate: the same
-    knots, spline order (e.g. a phi2 spline_k=1) and clipping as the model."""
+    """Compile ``make_stream_track`` for one coordinate with jit + vmap.
+
+    Uses the same knots, spline order (e.g. a phi2 ``spline_k=1``) and clipping
+    as the model.
+    """
     x = jnp.asarray(x)
 
     def one(loc_vals, scale_vals):
@@ -216,13 +326,31 @@ def _track_evaluator(stream_model, coord, x):
 
 
 def kinematic_tracks(stream_model, params, phi1_grid, samples=None, coords=TRACK_COORDS, stream_name="stream"):
-    """Track (loc) and intrinsic width (scale) of the stream in each coordinate
-    on `phi1_grid`.
+    """Track (loc) and intrinsic width (scale) of the stream in each coordinate.
 
-    params: nested parameters of the model holding the stream (e.g. the Stage 4
-    `full_params`), or the stream's own parameter dict.
-    Returns {"phi1": grid, coord: {"best": (loc, width)[, "loc", "width":
-    percentile dicts, "loc_draws", "width_draws"]}}."""
+    Parameters
+    ----------
+    stream_model : thalweg.ModelComponent
+        The stream component.
+    params : dict
+        Nested parameters of the model holding the stream (e.g. the Stage 4
+        ``full_params``), or the stream's own parameters.
+    phi1_grid : array_like
+        Where to evaluate.
+    samples : dict, optional
+        Samples from `stream_param_samples`; adds percentiles and draws.
+    coords : sequence of str, optional
+        Default phi2, pm1, pm2, radial_velocity (those in the model).
+    stream_name : str, optional
+        Default ``"stream"``.
+
+    Returns
+    -------
+    dict
+        ``{"phi1": grid, coord: {"best": (loc, width)}}``; with samples each
+        coordinate also has ``"loc"`` and ``"width"`` (percentile dicts) and
+        ``"loc_draws"``, ``"width_draws"``.
+    """
     sp = params.get(stream_name, params)
     coords = [c for c in coords if c in stream_model.coord_distributions]
     x = np.asarray(phi1_grid)
@@ -245,10 +373,25 @@ def kinematic_tracks(stream_model, params, phi1_grid, samples=None, coords=TRACK
 
 
 def dm_offset_along(phi1, dm_offset, dm_knots=None, dm_spline_k=3):
-    """Distance-modulus offset on `phi1`. Constant offset (dm_knots=None):
-    dm_offset is a scalar or (n,) samples. phi1-dependent offset: dm_offset
-    holds the knot values, (K,) or (n, K) samples, and the spline is the one
-    IsochroneCMD uses. Returns (len(phi1),) or (n, len(phi1))."""
+    """Distance-modulus offset along phi1.
+
+    Parameters
+    ----------
+    phi1 : array_like
+        Where to evaluate.
+    dm_offset : float or array_like
+        Constant offset (``dm_knots`` None): a scalar or ``(n,)`` samples.
+        phi1-dependent offset: the knot values, ``(K,)`` or ``(n, K)`` samples.
+    dm_knots : array_like, optional
+        Knots of a phi1-dependent offset (the spline ``IsochroneCMD`` uses).
+    dm_spline_k : int, optional
+        Spline order. Default 3.
+
+    Returns
+    -------
+    numpy.ndarray
+        Shape ``(len(phi1),)`` or ``(n, len(phi1))``.
+    """
     phi1 = np.asarray(phi1, dtype=float)
     off = np.asarray(dm_offset, dtype=float)
     if dm_knots is None:
@@ -262,22 +405,50 @@ def dm_offset_along(phi1, dm_offset, dm_knots=None, dm_spline_k=3):
 
 
 def distance_from_distmod(phi1, coeffs, dm_offset=0.0, dm_knots=None, dm_spline_k=3):
-    """Heliocentric distance [kpc] from a distance-modulus polynomial in phi1
-    (highest power first, as numpy.polyval) plus an offset (see
-    `dm_offset_along`). Samples of the offset give an (n, len(phi1)) array."""
+    """Heliocentric distance from a distance-modulus polynomial plus an offset.
+
+    Parameters
+    ----------
+    phi1 : array_like
+        Where to evaluate.
+    coeffs : array_like
+        Polynomial coefficients in phi1, highest power first (as
+        `numpy.polyval`).
+    dm_offset, dm_knots, dm_spline_k : optional
+        Offset as in `dm_offset_along`.
+
+    Returns
+    -------
+    numpy.ndarray
+        Distance in kpc; ``(n, len(phi1))`` for offset samples.
+    """
     dm = np.polyval(np.asarray(coeffs, dtype=float), np.asarray(phi1, dtype=float))
     dm = dm + dm_offset_along(phi1, dm_offset, dm_knots, dm_spline_k)
     return 10 ** ((dm + 5) / 5) / 1e3
 
 
 def velocity_dispersion(tracks, distance_kpc):
-    """Stream dispersions in km/s on the track grid.
+    """Stream dispersions in physical units on the track grid.
 
-    pm widths are converted with 4.74 * sigma_mu * d. "tangential" is pm1 and
-    pm2 in quadrature, "3d" adds RV (only if there is an RV track), and
-    "phi2_pc" is the on-sky width in pc. `distance_kpc` is a callable of phi1,
-    an array on tracks["phi1"], or an (n_samples, n_phi1) array (e.g. from
-    dm_offset samples), which then propagates the distance uncertainty."""
+    PM widths are converted with ``4.74 sigma_mu d``. ``"tangential"`` is pm1 and
+    pm2 in quadrature, ``"3d"`` adds RV (if there is an RV track) and
+    ``"phi2_pc"`` is the on-sky width in pc.
+
+    Parameters
+    ----------
+    tracks : dict
+        Output of `kinematic_tracks`.
+    distance_kpc : callable or array_like
+        A callable of phi1, an array on ``tracks["phi1"]``, or an
+        ``(n_samples, n_phi1)`` array (e.g. from ``dm_offset`` samples), which
+        propagates the distance uncertainty.
+
+    Returns
+    -------
+    dict
+        ``"phi1"``, ``"distance_kpc"`` and each dispersion as a percentile dict
+        ``{"lo", "med", "hi"}`` (km/s; pc for ``"phi2_pc"``).
+    """
     x = tracks["phi1"]
     d = np.asarray(distance_kpc(x) if callable(distance_kpc) else distance_kpc, dtype=float)
     d2 = d if d.ndim == 2 else d[None]
@@ -311,10 +482,26 @@ def velocity_dispersion(tracks, distance_kpc):
 
 
 def data_coverage(phi1_data, phi1_grid, half_width=2.0, min_n=3):
-    """Boolean mask on phi1_grid: True where at least `min_n` of the given
-    stars (e.g. likely members with an RV) lie within +/- half_width deg.
-    Outside it, that track and width come from the spline prior and the
-    neighbouring knots rather than from data."""
+    """Where along phi1 a track is constrained by data.
+
+    Outside the mask the track and width come from the spline prior and the
+    neighbouring knots rather than from data.
+
+    Parameters
+    ----------
+    phi1_data : array_like
+        phi1 of the relevant stars (e.g. likely members with an RV).
+    phi1_grid : array_like
+        Grid of the mask.
+    half_width : float, optional
+        Window half width, deg. Default 2.
+    min_n : int, optional
+        Minimum number of stars in the window. Default 3.
+
+    Returns
+    -------
+    numpy.ndarray of bool
+    """
     p = np.sort(np.asarray(phi1_data, dtype=float))
     g = np.asarray(phi1_grid, dtype=float)
     n = np.searchsorted(p, g + half_width) - np.searchsorted(p, g - half_width)
@@ -322,10 +509,25 @@ def data_coverage(phi1_data, phi1_grid, half_width=2.0, min_n=3):
 
 
 def members_dict(data, p, threshold=0.5, coords=TRACK_COORDS):
-    """Stars with p > threshold from a ragged data dict (gm.table_to_arrays /
-    stream_models.table_to_arrays format), as plot_summary expects:
-    {"phi1", "phi2", coord, f"{coord}_phi1"} with each kinematic coordinate
-    restricted to the stars that have it."""
+    """Likely members from a ragged data dict, as `plot_summary` expects.
+
+    Parameters
+    ----------
+    data : dict
+        Ragged data (``stream_models.table_to_arrays`` format).
+    p : array_like
+        Membership probability of each star.
+    threshold : float, optional
+        Default 0.5.
+    coords : sequence of str, optional
+        Track coordinates.
+
+    Returns
+    -------
+    dict
+        ``"phi1"``, ``"phi2"``, ``"n"`` and, for each kinematic coordinate, the
+        members that have it with ``f"{coord}_phi1"``.
+    """
     m = np.asarray(p) > threshold
     out = {"phi1": np.asarray(data["phi1"])[m], "phi2": np.asarray(data["phi2"])[m], "n": int(m.sum())}
     for c in coords:
@@ -339,8 +541,17 @@ def members_dict(data, p, threshold=0.5, coords=TRACK_COORDS):
 
 
 def summarize_dispersions(disp, mask=None, coords=("pm1", "pm2", "tangential", "radial_velocity", "3d", "phi2_pc")):
-    """Print the median over phi1 (within `mask` if given) of each dispersion,
-    with the median 16-84% range."""
+    """Print the median of each dispersion over phi1 and its typical 16-84% range.
+
+    Parameters
+    ----------
+    disp : dict
+        Output of `velocity_dispersion`.
+    mask : array_like of bool, optional
+        Restrict to these grid points.
+    coords : sequence of str, optional
+        Dispersions to print.
+    """
     m = slice(None) if mask is None else np.asarray(mask)
     for c in coords:
         if c not in disp:
@@ -356,8 +567,20 @@ def summarize_dispersions(disp, mask=None, coords=("pm1", "pm2", "tangential", "
 # Arc length and density power spectrum
 # -----------------------------------------------------------------------------
 def arc_length_kpc(phi1, distance_kpc):
-    """Cumulative path length [kpc] along the track, from phi1 [deg] and the
-    distance on the same grid (ignores the phi2 curvature)."""
+    """Cumulative path length along the track (ignores the phi2 curvature).
+
+    Parameters
+    ----------
+    phi1 : array_like
+        phi1 grid, deg.
+    distance_kpc : array_like
+        Distance on the same grid.
+
+    Returns
+    -------
+    numpy.ndarray
+        Arc length in kpc, starting at 0.
+    """
     phi1 = np.asarray(phi1, dtype=float)
     d = np.asarray(distance_kpc, dtype=float)
     th = np.deg2rad(phi1)
@@ -366,9 +589,26 @@ def arc_length_kpc(phi1, distance_kpc):
 
 
 def density_power_spectrum(s, density, n_uniform=4096):
-    """Power spectrum of the linear density as a function of arc length s
-    [kpc]: resampled on a uniform grid, mean subtracted, Hann windowed.
-    Returns (wavelength [kpc], power), largest wavelength first."""
+    """Power spectrum of the linear density as a function of arc length.
+
+    The density is resampled on a uniform grid, mean subtracted and Hann
+    windowed.
+
+    Parameters
+    ----------
+    s : array_like
+        Arc length, kpc.
+    density : array_like
+        Linear density on ``s``.
+    n_uniform : int, optional
+        Points of the uniform grid. Default 4096.
+
+    Returns
+    -------
+    wavelength : numpy.ndarray
+        kpc, largest first.
+    power : numpy.ndarray
+    """
     s = np.asarray(s, dtype=float)
     su = np.linspace(s.min(), s.max(), n_uniform)
     y = np.interp(su, s, np.asarray(density, dtype=float))
@@ -382,9 +622,24 @@ def density_power_spectrum(s, density, n_uniform=4096):
 # Export
 # -----------------------------------------------------------------------------
 def tracks_table(tracks, disp=None, density=None):
-    """astropy Table, one row per phi1 grid point: median track and width of
-    each coordinate with 16/84 percentiles, and (if given) the dispersions in
-    km/s, the distance and the linear density."""
+    """Tracks as an astropy Table, one row per phi1 grid point.
+
+    Median track and width of each coordinate with 16/84 percentiles and, if
+    given, the dispersions, the distance and the linear density.
+
+    Parameters
+    ----------
+    tracks : dict
+        Output of `kinematic_tracks`.
+    disp : dict, optional
+        Output of `velocity_dispersion`.
+    density : dict, optional
+        Output of `linear_density`.
+
+    Returns
+    -------
+    astropy.table.Table
+    """
     import astropy.table as at
 
     t = at.Table()
@@ -417,9 +672,22 @@ def tracks_table(tracks, disp=None, density=None):
 
 
 def track_splines(tracks, k=3):
-    """{coord: spline(phi1) of the median track, f"{coord}_width": spline of
-    the median width}, as scipy InterpolatedUnivariateSplines on the track
-    grid. "rv" is an alias of "radial_velocity" (the old splines_dict.pkl keys)."""
+    """Splines of the median track and width of each coordinate.
+
+    Parameters
+    ----------
+    tracks : dict
+        Output of `kinematic_tracks`.
+    k : int, optional
+        Spline order. Default 3.
+
+    Returns
+    -------
+    dict
+        ``{coord: spline, f"{coord}_width": spline}`` (scipy
+        ``InterpolatedUnivariateSpline`` on the track grid). ``"rv"`` aliases
+        ``"radial_velocity"`` (the keys of the old ``splines_dict.pkl``).
+    """
     from scipy.interpolate import InterpolatedUnivariateSpline as IUS
 
     x = tracks["phi1"]
@@ -438,8 +706,22 @@ def track_splines(tracks, k=3):
 
 
 def save_tracks(prefix, tracks, disp=None, density=None, extra_meta=None):
-    """Write <prefix>.fits (tracks_table) and <prefix>_splines.pkl
-    (track_splines plus the raw percentile arrays). Returns the two paths."""
+    """Write the tracks table and splines.
+
+    Parameters
+    ----------
+    prefix : str or path-like
+        Writes ``<prefix>.fits`` (`tracks_table`) and ``<prefix>_splines.pkl``
+        (`track_splines` plus the percentile arrays, without the draws).
+    tracks, disp, density : dict
+        As for `tracks_table`.
+    extra_meta : dict, optional
+        Added to the table metadata.
+
+    Returns
+    -------
+    fits_path, pkl_path : pathlib.Path
+    """
     prefix = Path(prefix)
     prefix.parent.mkdir(parents=True, exist_ok=True)
     t = tracks_table(tracks, disp, density)
@@ -466,7 +748,7 @@ def _band(ax, x, pct, color, label=None, alpha=0.3, lw=1.5):
 
 
 def _shade_uncovered(ax, x, mask, label=None):
-    """Grey out the phi1 ranges where mask is False."""
+    """Grey out the phi1 ranges where ``mask`` is False."""
     if mask is None:
         return
     m = ~np.asarray(mask)
@@ -478,7 +760,25 @@ def _shade_uncovered(ax, x, mask, label=None):
 
 
 def plot_linear_density(density, ax=None, knot_spacing=None, title="", peaks=None):
-    """Stream and off-track linear density, stacked, with 16-84% bands."""
+    """Plot the stream and off-track linear density, stacked, with 16-84% bands.
+
+    Parameters
+    ----------
+    density : dict
+        Output of `linear_density`.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on.
+    knot_spacing : float, optional
+        Draw an arrow of this length for scale.
+    title : str, optional
+        Axes title.
+    peaks : sequence of float, optional
+        phi1 positions to mark.
+
+    Returns
+    -------
+    matplotlib.axes.Axes
+    """
     colors = {"stream": "C0", "offtrack": "C3", "total": "k"}
     if ax is None:
         _, ax = plt.subplots(figsize=(12, 3.5), constrained_layout=True)
@@ -516,15 +816,36 @@ def plot_linear_density(density, ax=None, knot_spacing=None, title="", peaks=Non
 
 def plot_summary(tracks, density=None, members=None, offtrack_members=None, reference=None, coverage=None,
                  knot_spacings=None, title="", savepath=None):
-    """Stacked panels like the old six-panel figure: linear density, then each
-    coordinate's track (line), 16-84% of the track (dark band) and +/- the
-    intrinsic width (light band).
+    """Stacked summary panels: linear density, then each coordinate's track.
 
-    members / offtrack_members: optional {"phi1": ..., coord: values,
-    f"{coord}_phi1": phi1 for that coord if different (e.g. RV subset)}.
-    reference: optional callable(phi1, coord) -> value (e.g. the input track).
-    coverage: optional {coord: bool mask on tracks["phi1"]}; uncovered ranges
-    are greyed out. knot_spacings: optional {coord: spacing} for the arrows."""
+    Each track panel shows the track (line), its 16-84% range (dark band) and
+    +/- the intrinsic width (light band).
+
+    Parameters
+    ----------
+    tracks : dict
+        Output of `kinematic_tracks`.
+    density : dict, optional
+        Output of `linear_density` (adds the top panel).
+    members, offtrack_members : dict, optional
+        ``{"phi1": ..., coord: values, f"{coord}_phi1": ...}``, e.g. from
+        `members_dict`.
+    reference : callable, optional
+        ``reference(phi1, coord)``, e.g. the input track.
+    coverage : dict, optional
+        ``{coord: bool mask on tracks["phi1"]}``; uncovered ranges are greyed
+        out.
+    knot_spacings : dict, optional
+        ``{coord: spacing}`` for the scale arrows.
+    title : str, optional
+        Figure title.
+    savepath : str or path-like, optional
+        Save the figure here.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
     coords = [c for c in TRACK_COORDS if c in tracks]
     n = len(coords) + (density is not None)
     fig, axes = plt.subplots(n, 1, figsize=(11, 1.9 * n + 0.6), sharex=True, constrained_layout=True)
@@ -571,7 +892,23 @@ def plot_summary(tracks, density=None, members=None, offtrack_members=None, refe
 
 
 def plot_widths(tracks, coverage=None, title="", savepath=None):
-    """Intrinsic widths in observed units with 16-84% bands."""
+    """Plot the intrinsic widths in observed units with 16-84% bands.
+
+    Parameters
+    ----------
+    tracks : dict
+        Output of `kinematic_tracks`.
+    coverage : dict, optional
+        ``{coord: bool mask}``; uncovered ranges are greyed out.
+    title : str, optional
+        Figure title.
+    savepath : str or path-like, optional
+        Save the figure here.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
     coords = [c for c in TRACK_COORDS if c in tracks]
     fig, axes = plt.subplots(len(coords), 1, figsize=(10, 1.8 * len(coords) + 0.6), sharex=True,
                              constrained_layout=True)
@@ -597,10 +934,26 @@ def plot_widths(tracks, coverage=None, title="", savepath=None):
 
 
 def plot_velocity_dispersion(disp, coverage=None, title="", savepath=None, ylim=None):
-    """Velocity dispersions in km/s along the stream (3D / tangential, pm1,
-    pm2, RV) and the distance used. coverage: bool mask on disp["phi1"] where
-    the RV dispersion is constrained by data; the 3D and RV panels are greyed
-    out elsewhere."""
+    """Plot the velocity dispersions along the stream and the distance used.
+
+    Parameters
+    ----------
+    disp : dict
+        Output of `velocity_dispersion`.
+    coverage : array_like of bool, optional
+        Mask on ``disp["phi1"]`` where the RV dispersion is constrained by
+        data; the 3D and RV panels are greyed out elsewhere.
+    title : str, optional
+        Figure title.
+    savepath : str or path-like, optional
+        Save the figure here.
+    ylim : tuple of float, optional
+        y range of the dispersion panels.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
     x = disp["phi1"]
     rows = [c for c in ("3d", "pm1", "pm2", "radial_velocity") if c in disp]
     if "3d" not in disp and "tangential" in disp:
@@ -631,5 +984,16 @@ def plot_velocity_dispersion(disp, coverage=None, title="", savepath=None, ylim=
 
 
 def membership_summary(p_member, thresholds=(0.5, 0.75, 0.9), label="stream"):
+    """Print the summed membership probability and the counts above thresholds.
+
+    Parameters
+    ----------
+    p_member : array_like
+        Membership probabilities.
+    thresholds : sequence of float, optional
+        Default (0.5, 0.75, 0.9).
+    label : str, optional
+        Printed label. Default ``"stream"``.
+    """
     p = np.asarray(p_member)
     print(f"{label}: sum p = {p.sum():.1f}; " + ", ".join(f"p > {t:g}: {int((p > t).sum())}" for t in thresholds))

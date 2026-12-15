@@ -1,3 +1,16 @@
+"""SVI fitting helpers shared by the stream pipelines.
+
+`run_SVI` (Adam with a step-wise cosine schedule, gradient clipping and
+optional per-parameter learning-rate multipliers), saving and loading fits
+(`save_svi_result`, `try_load_cached`), point estimates from a guide
+(`get_svi_params`), loaders for the CMD flow and isochrone, and a soft prior on
+the stream fraction (`make_stream_frac_prior`).
+
+`load_real_data`, `table_to_arrays`, `get_coord_bounds` and
+`create_svi_datasets` are the original GD-1 (CATS-based) data path; the newer
+pipelines use ``stream_models.table_to_arrays`` and their own
+``get_coord_bounds``. Importing this module enables JAX 64-bit mode.
+"""
 import jax
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
@@ -34,8 +47,21 @@ DATA_DIR = ROOT_DIR / "data"
 
 def load_real_data(filename):
     ## ADD STREAM_DATA LATER
-    '''Load (or compute) the real, CATS-processed run/background/stream tables.'''
+    """Load the CATS-processed run, background and stream tables (GD-1 path).
 
+    Parameters
+    ----------
+    filename : str or path-like
+        Pickle with ``run_data``, ``bkg_data``, ``stream_data`` and
+        ``pawprint``.
+
+    Returns
+    -------
+    run_data, bkg_data, stream_data : astropy.table.Table
+        With ``pm1``/``pm2`` columns added.
+    pawprint : object
+        The CATS pawprint.
+    """
     with open(filename, "rb") as f:
         post_cats = pickle.load(f)
 
@@ -58,22 +84,25 @@ def load_real_data(filename):
 
 
 def table_to_arrays(tbl):
-    '''Convert an astropy Table (masked columns for pm/rv/errors) into the
-    ragged, per-coordinate-plate dict-of-jnp-array format consumed by the
-    new `ComponentMixtureModel.__call__` (see `thalweg.model`) and
-    `initialize_stream._coord_x`/`_phi1_key`.
+    """Convert an astropy Table to the ragged ``(data, err)`` format (GD-1 path).
 
-    Unlike the old convention (fill missing pm1/pm2/radial_velocity with
-    value=0, error=1e4 to keep every coordinate's arrays the same length as
-    `phi1`), this DROPS invalid/masked rows independently per coordinate, so
-    each coordinate gets its own (generally smaller, differently-sized)
-    array. Each ragged coordinate's own valid-star `phi1` subsample is
-    stored alongside it under the `initialize_stream._phi1_key(coord)`
-    convention (e.g. "pm1_phi1") so it can be used as the conditioning
-    array for that coordinate's spline/mixture terms at model-construction
-    time, independently of the other coordinates' (differently-sized)
-    subsamples.
-    '''
+    Rows with invalid photometry are removed. Masked pm/rv rows are dropped per
+    coordinate (instead of the old fill with value 0 and error 1e4), so each
+    kinematic coordinate has its own, generally shorter, arrays, stored with its
+    ``<coord>_phi1``, ``<coord>_phi2`` and ``<coord>_valid`` arrays for
+    conditioning. Expects columns ``pm1``, ``pm2``, ``radial_velocity``, their
+    ``*_error`` columns, ``g_0`` and ``r_0``.
+
+    Parameters
+    ----------
+    tbl : astropy.table.Table
+        The stars.
+
+    Returns
+    -------
+    data : dict
+    err : dict
+    """
     tbl = tbl.copy()
 
     # Drop rows with invalid/sentinel PS1 photometry (e.g. missing-photometry
@@ -130,16 +159,25 @@ def table_to_arrays(tbl):
 
 
 def get_coord_bounds(run_data, pawprint):
-    '''Coordinate bounds for phi1/phi2/pm1/pm2/rv. Uses the real
-    initialize_stream.get_bounds_and_grids (pawprint-based pm1/pm2 bounds)
-    when a pawprint is available, otherwise falls back to a percentile-based
-    proper-motion box (proxy data path).
+    """Coordinate bounds and plot grids from the data range (GD-1 path).
 
-    NOTE: `run_data["pm1"]`/`"pm2"`/`"radial_velocity"` are now the ragged,
-    already-valid-only arrays produced by `table_to_arrays` (invalid/missing
-    rows dropped per-coordinate, not sentinel-filled with 0/1e4), so no
-    `!= 0`-style sentinel filtering is needed here anymore -- doing so would
-    now incorrectly drop genuine near-zero measurements.'''
+    The inputs are the ragged, valid-only arrays from `table_to_arrays`, so no
+    sentinel filtering is needed (it would drop genuine near-zero values).
+
+    Parameters
+    ----------
+    run_data : dict
+        Ragged run data.
+    pawprint : object
+        Unused; kept for the call signature.
+
+    Returns
+    -------
+    coord_bounds : dict
+        ``{coord: (lo, hi)}`` for phi1, phi2, pm1, pm2, radial_velocity.
+    plot_grids : dict
+        ``{coord: linspace}``.
+    """
     # if pawprint is not None:
     #     return init_stream.get_bounds_and_grids(run_data, pawprint)
 
@@ -169,12 +207,12 @@ def _lr_mult(name, lr_multipliers):
 
 
 def _lr_label(name, lr_multipliers):
-    """optax.multi_transform label for a parameter: its total multiplier as a string."""
+    """``optax.multi_transform`` label of a parameter: its total multiplier as a string."""
     return repr(_lr_mult(name, lr_multipliers))
 
 
 def _all_lr_labels(lr_multipliers):
-    """Every possible total multiplier (products over subsets of matching patterns)."""
+    """Every possible total multiplier (products over subsets of the patterns)."""
     labels = {1.0}
     for mult in lr_multipliers.values():
         labels |= {l * float(mult) for l in labels}
@@ -185,20 +223,53 @@ def run_SVI(model, init_params, data, err=None,
             num_steps=10_000, GuideFunction=AutoNormal,
             adaptive_lr=True, init_lr=5e-3, num_particles=3,
             keys=None, lr_multipliers=None):
-    '''Run SVI to fit `model` starting from `init_params`. Mirrors
-    run_full_gd1_model.run_SVI exactly.
+    """Fit a model with SVI, starting from given parameter values.
 
-    lr_multipliers : dict[str, float], optional
-        Per-parameter learning-rate multipliers (default None: one learning
-        rate for everything, the original behavior). Keys are substrings
-        matched against the guide's parameter names (e.g.
-        ``{"mixing_distribution": 10.0}`` speeds up every parameter whose name
-        contains "mixing_distribution", such as
-        "offtrack:phi1-phi2:mixing_distribution_auto_loc"); a parameter takes
-        the product of all matching multipliers. Applied after Adam's
-        normalization, so it scales the step size on top of the schedule.
+    With ``adaptive_lr`` the optimizer is gradient clipping (10) plus Adam with a
+    schedule: constant ``init_lr`` for the first eighth of the steps, then two
+    cosine decays (to ``init_lr/10`` and ``init_lr/100``).
+
+    Parameters
+    ----------
+    model : thalweg.ModelComponent or thalweg.ComponentMixtureModel
+        The model (called as ``model(data=..., err=...)``).
+    init_params : dict
+        Packed (flat numpyro site) starting values. ``init_to_value`` only
+        matches flat site names, so pack nested values with
+        ``model.pack_params`` first.
+    data : dict
+        Ragged data.
+    err : dict, optional
+        Errors of the kinematic coordinates.
+    num_steps : int, optional
+        Default 10000.
+    GuideFunction : type, optional
+        Autoguide class. Default `numpyro.infer.autoguide.AutoNormal`.
+    adaptive_lr : bool, optional
+        Use the schedule above (default True); otherwise ``ClippedAdam`` at a
+        constant ``init_lr``.
+    init_lr : float, optional
+        Default 5e-3.
+    num_particles : int, optional
+        ELBO particles. Default 3 (1 is enough with convolved errors).
+    keys : sequence of jax.Array, optional
+        Two PRNG keys (init and run). Default from ``PRNGKey(42)``.
+    lr_multipliers : dict, optional
+        ``{substring: multiplier}`` matched against the guide's parameter names,
+        e.g. ``{"mixing_distribution": 10.0}``; a parameter takes the product
+        of all matching multipliers, applied after Adam's normalization.
         Requires ``adaptive_lr=True``.
-    '''
+
+    Returns
+    -------
+    svi_results : numpyro.infer.svi.SVIRunResult
+    guide : numpyro.infer.autoguide.AutoGuide
+
+    Raises
+    ------
+    ValueError
+        If ``lr_multipliers`` is given without ``adaptive_lr``.
+    """
     if keys is None:
         keys = jax.random.split(jax.random.PRNGKey(42), num=2)
 
@@ -244,6 +315,28 @@ def run_SVI(model, init_params, data, err=None,
 
 
 def get_svi_params(model, data, svi_results, guide, num_samples=1, key=None):
+    """Nested parameters at the median of guide samples.
+
+    Parameters
+    ----------
+    model : thalweg.ModelComponent or thalweg.ComponentMixtureModel
+        The fitted model.
+    data : dict
+        Data (passed to ``Predictive``).
+    svi_results : numpyro.infer.svi.SVIRunResult
+        The SVI result.
+    guide : numpyro.infer.autoguide.AutoGuide
+        The guide.
+    num_samples : int, optional
+        Number of guide samples. Default 1.
+    key : jax.Array, optional
+        PRNG key. Default ``PRNGKey(12345)``.
+
+    Returns
+    -------
+    dict
+        Nested parameters.
+    """
     if key is None:
         key = jax.random.PRNGKey(12345)
     pred_dist = Predictive(guide, params=svi_results.params, num_samples=num_samples)
@@ -265,6 +358,19 @@ def save_svi_result(filename, svi_results, guide, params=None):
     # rather than by reference and handles this correctly, so it's used here
     # instead of `pickle` for any SVI result/guide that might reference the
     # CMD flow (i.e. anything from the background model onward).
+    """Save an SVI fit with cloudpickle.
+
+    Parameters
+    ----------
+    filename : str or path-like
+        Output pickle.
+    svi_results : numpyro.infer.svi.SVIRunResult
+        The SVI result.
+    guide : numpyro.infer.autoguide.AutoGuide
+        The guide.
+    params : dict, optional
+        Extra parameters to store.
+    """
     d = {"svi_results": svi_results, "guide": guide}
     if params is not None:
         d["params"] = params
@@ -273,14 +379,37 @@ def save_svi_result(filename, svi_results, guide, params=None):
 
 
 def load_svi_result(filename):
+    """Load a fit saved by `save_svi_result`.
+
+    Parameters
+    ----------
+    filename : str or path-like
+        The pickle.
+
+    Returns
+    -------
+    dict
+        ``{"svi_results", "guide"[, "params"]}``.
+    """
     with open(filename, "rb") as f:
         return cloudpickle.load(f)
 
 
 def try_load_cached(filename):
-    '''Load a cached SVI result if `filename` exists and is readable;
-    otherwise (missing, or corrupt e.g. from an interrupted previous run)
-    return None so the caller can refit instead of crashing.'''
+    """Load a cached fit, or return None if it is missing or unreadable.
+
+    A corrupt file (e.g. from an interrupted run) is reported and treated as
+    missing, so the caller refits instead of crashing.
+
+    Parameters
+    ----------
+    filename : pathlib.Path
+        The pickle.
+
+    Returns
+    -------
+    dict or None
+    """
     if not filename.exists():
         return None
     try:
@@ -291,6 +420,21 @@ def try_load_cached(filename):
 
 
 def create_svi_datasets(filename=None):
+    """Ragged run, background and stream data sets from a CATS pickle (GD-1 path).
+
+    Keeps stars with phi1 > -80.
+
+    Parameters
+    ----------
+    filename : str or path-like
+        Pickle as for `load_real_data`, also holding ``iso_obj``.
+
+    Returns
+    -------
+    tuple
+        ``(run_data, run_data_err, bkg_data, bkg_data_err, stream_data,
+        stream_data_err, iso_obj, pawprint)``.
+    """
     if filename is None:
         print("No filename provided for cached data; computing from scratch.")
 
@@ -316,6 +460,20 @@ def create_svi_datasets(filename=None):
     return run_data,run_data_err,bkg_data,bkg_data_err,stream_data,stream_data_err,iso_obj,pawprint
 
 def load_CMD_flow(cmd_flow_prefix, flow_key=42):
+    """Load the pretrained background CMD flow if it exists.
+
+    Parameters
+    ----------
+    cmd_flow_prefix : pathlib.Path
+        Prefix of ``<prefix>.eqx`` and ``<prefix>_meta.json``.
+    flow_key : int, optional
+        Seed for the skeleton flow. Default 42.
+
+    Returns
+    -------
+    cmd_flow, cmd_norm_stats
+        The flow and its statistics, or ``(None, None)`` if not found.
+    """
     flow_key = jax.random.key(flow_key)
     if (cmd_flow_prefix.with_suffix(".eqx")).exists() and Path(f"{cmd_flow_prefix}_meta.json").exists():
         cmd_flow, cmd_norm_stats = cmd_flow_pretrain.load_flow(cmd_flow_prefix, flow_key)
@@ -327,6 +485,18 @@ def load_CMD_flow(cmd_flow_prefix, flow_key=42):
     return cmd_flow, cmd_norm_stats
 
 def load_stream_isochrone(iso_path):
+    """Load the stream isochrone if it exists.
+
+    Parameters
+    ----------
+    iso_path : pathlib.Path
+        Isochrone json (``initialize_stream.load_stream_isochrone``).
+
+    Returns
+    -------
+    dict or None
+        The isochrone, or None (no stream CMD term) if the file is missing.
+    """
     if iso_path.exists():
         stream_isochrone = init_stream.load_stream_isochrone(iso_path)
         print(f"Loaded stream isochrone CMD track from {iso_path}")
@@ -342,74 +512,36 @@ def load_stream_isochrone(iso_path):
 
 
 def make_stream_frac_prior(f_target, order_of_magnitude=1.0):
-    """
-    A 2-component ``mixture-probs`` prior (drop-in replacement for
-    ``dist.Dirichlet(jnp.array([1.0, 1.0]))`` in ``stream_bkg_mm =
-    ComponentMixtureModel(<this>, components=[bkg_model_mm, stream_model_mm])``)
-    that softly favors the stream fraction being within roughly
-    ``order_of_magnitude`` orders of magnitude of ``f_target`` (1-sigma),
-    instead of the flat/uninformative Dirichlet(1, 1).
+    """Soft prior on the stream fraction for a two-component ``mixture-probs``.
 
-    Implemented as a Normal in logit ("log-odds") space, pushed through
-    numpyro's ``StickBreakingTransform`` -- the *same* transform
-    ``AutoNormal`` already uses by default for any Dirichlet-supported site
-    -- so this is a SOFT prior (smooth restoring gradient everywhere, no
-    hard wall/cutoff) rather than a hard truncation. This matters for two
-    reasons:
+    A drop-in replacement for ``dist.Dirichlet(jnp.array([1.0, 1.0]))`` in a
+    background + stream ``ComponentMixtureModel``. It is a Normal in log-odds,
+    pushed through ``StickBreakingTransform`` (the transform ``AutoNormal`` uses
+    for simplex sites), so it is a Gaussian pull in the guide's unconstrained
+    space with a nonzero gradient everywhere. A hard cutoff, like the flat
+    Dirichlet(1, 1), gives zero gradient inside its range and does not help SVI
+    leave the corner where the stream fraction collapses to ~0.
 
-    1. A hard cutoff (e.g. a truncated/boxcar prior in logit space) would
-       contribute exactly zero gradient inside its allowed region -- same
-       problem as the flat Dirichlet(1, 1) -- so it wouldn't actually help
-       pull SVI out of the near-zero, vanishing-gradient corner of
-       AutoNormal's unconstrained parameterization that's been the
-       recurring cause of the mixture-probs collapsing to ~0. A smooth
-       Normal-shaped prior in logit space, by contrast, supplies a
-       nonzero, non-vanishing gradient pulling the fit back toward
-       ``f_target`` from anywhere (see the `TransformedDistribution` /
-       `StickBreakingTransform` Jacobian-cancellation argument that makes
-       this exactly a clean Gaussian pull in the guide's own unconstrained
-       space -- verified numerically).
-    2. ``len(stream_data)/len(run_data)`` is actually a fairly trustworthy
-       estimate of the true stream fraction -- if anything a slight
-       OVER-estimate rather than an under-estimate: ``stream_data``'s PM +
-       CMD cut is strict/tight but deliberately built to not exclude any
-       expected stream stars, so its main failure mode is letting in a bit
-       of background contamination near the box edges, not missing real
-       members. That means the direct ELBO sweep's f_stream ~ 0.024 optimum
-       (~24x the naive ratio) should NOT be read as "the naive count
-       undershooting the truth" -- it's a real discrepancy, more likely a
-       sign of a genuine mismatch between the current background/stream
-       model SHAPES in the region of PM/CMD/spatial space where they
-       overlap (an open question, separate from this prior, worth
-       investigating on its own). Given that, a SOFT prior anchored on the
-       naive count is the right call either way: it doesn't hard-commit to
-       a number that may itself be a modeling artifact, while still
-       supplying the gradient needed to escape the near-zero corner.
-
-    Contributes only O(1) to the total loss (a single log-density term, not
-    summed over stars), so -- like the earlier concentration-sweep tests --
-    it's far too weak to override an ~N_star-scale likelihood pull; its job
-    is to nudge SVI away from the pathological near-zero corner, not to pin
-    the answer to ``f_target``.
+    ``len(stream_data) / len(run_data)`` is a reasonable anchor (if anything a
+    slight over-estimate, since the stream_data cuts are built not to exclude
+    members). The prior adds a single O(1) term to the loss, so it cannot
+    override the likelihood; it only nudges SVI away from the near-zero corner.
 
     Parameters
     ----------
-    f_target
-        Central stream-fraction value to anchor the prior on, e.g.
-        ``len(stream_data['phi1']) / len(run_data['phi1'])``.
-    order_of_magnitude
-        Roughly how many orders of magnitude around ``f_target`` should be
-        covered at 1-sigma (e.g. 1.0 -- the default -- means the 16th/84th
-        percentiles of the induced f_stream marginal sit close to
-        ``f_target / 10`` and ``f_target * 10``).
+    f_target : float
+        Central stream fraction, e.g.
+        ``len(stream_data["phi1"]) / len(run_data["phi1"])``.
+    order_of_magnitude : float, optional
+        1-sigma width in decades: with the default 1, the 16th and 84th
+        percentiles of the stream fraction are near ``f_target / 10`` and
+        ``f_target * 10``.
 
     Returns
     -------
-    A numpyro ``Distribution`` with ``event_shape == (2,)`` and
-    ``support == constraints.simplex``, giving ``[1 - f_stream, f_stream]``
-    -- matching the ``[bkg, stream]`` ordering used elsewhere in this
-    notebook/pipeline (e.g. ``packed_params["mixture-probs"] = jnp.array([1
-    - f_stream, f_stream])``).
+    numpyro.distributions.Distribution
+        ``event_shape == (2,)``, support the simplex, values
+        ``[1 - f_stream, f_stream]`` (the ``[background, stream]`` order).
     """
     f_target = jnp.asarray(f_target)
     # NOTE: StickBreakingTransform's FIRST simplex output component is the

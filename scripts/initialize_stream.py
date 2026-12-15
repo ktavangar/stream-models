@@ -1,3 +1,24 @@
+"""Builders for the background, stream and off-track model components.
+
+These functions turn data, coordinate bounds and knot spacings into
+``thalweg.ModelComponent`` objects with the distributions and priors used by
+every stream pipeline:
+
+* `make_bkg_model_component`: phi1 ``IndependentGMM``; phi2 linear (or
+  quadratic) gradient with a gap over the stream corridor; per-knot
+  truncated-normal mixtures in pm1, pm2 and rv; optionally the frozen
+  background CMD flow.
+* `make_stream_model_component`: phi1 ``IndependentGMM``; truncated-normal
+  splines for the track and width in phi2, pm1, pm2 and rv; optionally an
+  ``IsochroneCMD`` term with a selection function.
+* `make_offtrack_model_component`: a lattice of (phi1, phi2) nodes with
+  per-node kinematics tied to the fitted stream track, with Dirichlet,
+  softmax or GP priors on the node weights.
+
+Data use the ragged format of ``thalweg``: a coordinate that not every star
+has (pm1, pm2, rv, photometry) carries its own ``<coord>_phi1``,
+``<coord>_phi2`` and ``<coord>_valid`` arrays (see `_phi1_key`).
+"""
 import functools
 import json
 import warnings
@@ -36,13 +57,25 @@ DEFAULT_GAP_HALF_WIDTH = 1.0
 
 
 def edge_knots(lo, hi, spacing):
-    """phi1 knot (or node) grid whose first point is at ``lo`` and last at ``hi``.
+    """Knot (or node) grid whose first point is at ``lo`` and last at ``hi``.
 
-    ``n = max(2, ceil((hi - lo) / spacing - 1e-6) + 1)`` points, evenly spaced
-    by ``(hi - lo) / (n - 1)`` (at most the requested ``spacing``). When
-    ``hi - lo`` is a multiple of ``spacing`` this is exactly the old
-    ``jnp.arange(lo, hi + 1e-3, spacing)`` grid. Used for every phi1 knot grid
-    (background, stream, contamination, off-track phi1 nodes).
+    ``n = max(2, ceil((hi - lo) / spacing - 1e-6) + 1)`` points, evenly spaced by
+    ``(hi - lo) / (n - 1)``, which is at most ``spacing``. When ``hi - lo`` is a
+    multiple of ``spacing`` this is the old ``jnp.arange(lo, hi + 1e-3, spacing)``
+    grid. Used for every phi1 knot grid (background, stream, contamination,
+    off-track phi1 nodes).
+
+    Parameters
+    ----------
+    lo, hi : float
+        First and last knot.
+    spacing : float
+        Largest allowed spacing.
+
+    Returns
+    -------
+    jax.Array
+        The knots; the last one is exactly ``hi``.
     """
     import math
 
@@ -59,100 +92,78 @@ CMD_COORD = ("PS_g", "PS_r")
 
 
 def _phi1_key(coord_name):
-    """Convert a coordinate name (a plain string like "pm1", or a joint/
-    tuple coordinate like ``CMD_COORD``) into the ``data`` dict key used to
-    look up *that coordinate's own* phi1-conditioning subsample -- e.g.
-    "pm1" -> "pm1_phi1", ``("PS_g", "PS_r")`` -> "PS_g-PS_r_phi1".
+    """Return the data key of a coordinate's own phi1 array, e.g. ``"pm1"`` -> ``"pm1_phi1"``.
 
-    This is the other half of the per-coordinate-plate architecture change
-    in ``thalweg.model.ComponentMixtureModel.__call__``: since not
-    every star has proper motions/radial velocities/photometry, each
-    coordinate's spline/mixture terms need to be conditioned on ("x"'d
-    against) *that coordinate's own* valid-star phi1 values, not one shared
-    full-sample phi1 array -- otherwise the conditioning array and the
-    observed values passed to `__call__` would have mismatched lengths.
+    Joint (tuple) coordinates are joined with ``-``:
+    ``("PS_g", "PS_r")`` -> ``"PS_g-PS_r_phi1"``. Not every star has proper
+    motions, radial velocities or photometry, so each coordinate's terms are
+    conditioned on its own valid stars' phi1; otherwise the conditioning array
+    and the observed values would have different lengths.
     """
     name = coord_name if isinstance(coord_name, str) else "-".join(coord_name)
     return f"{name}_phi1"
 
 
 def _coord_x(data, coord_name):
-    """Get the phi1 array to condition ``coord_name``'s distribution on.
+    """phi1 array to condition ``coord_name``'s distribution on.
 
-    Uses the coordinate's own valid-subsample phi1 array if present in
-    ``data`` under the ``<coord>_phi1`` convention (see `_phi1_key`);
-    otherwise falls back to the full ``data["phi1"]`` array. The fallback
-    preserves the old, single-shared-N behavior for any caller that hasn't
-    been updated to pass per-coordinate subsamples, so this is backwards
-    compatible.
+    Uses the coordinate's own ``<coord>_phi1`` array if ``data`` has one (see
+    `_phi1_key`), otherwise the full ``data["phi1"]``, which keeps the old
+    single-length behaviour for callers that do not pass ragged data.
     """
     return data.get(_phi1_key(coord_name), data["phi1"])
 
 
 def _phi2_key(coord_name):
-    """Mirror of `_phi1_key`, but for *phi2* -- e.g. "pm1" -> "pm1_phi2".
+    """Return the data key of a coordinate's own phi2 array, e.g. ``"pm1"`` -> ``"pm1_phi2"``.
 
-    Needed alongside `_phi1_key`/`_coord_x` once a coordinate's
-    `conditioning_dist` is D=2 (a joint (phi1,phi2) `IndependentGMM`, e.g.
-    `make_offtrack_model_component`'s spatial grid) rather than D=1: the
-    `TruncatedNormalGMMConditional`'s own `x` then needs each coordinate's
-    own valid-star *(phi1, phi2) pairs*, not phi1 alone -- see `_coord_x2`.
+    Needed when a coordinate is conditioned on (phi1, phi2), as the off-track
+    ``TruncatedNormalGMMConditional`` terms are; see `_coord_x2`.
     """
     name = coord_name if isinstance(coord_name, str) else "-".join(coord_name)
     return f"{name}_phi2"
 
 
 def _coord_x2(data, coord_name):
-    """Get the phi2 array to condition ``coord_name``'s distribution on.
+    """phi2 array to condition ``coord_name``'s distribution on.
 
-    Mirror of `_coord_x`: uses the coordinate's own valid-subsample phi2
-    array if present in ``data`` under the ``<coord>_phi2`` convention (see
-    `_phi2_key`); otherwise falls back to the full ``data["phi2"]`` array.
+    Mirror of `_coord_x`: the coordinate's own ``<coord>_phi2`` array if present,
+    otherwise ``data["phi2"]``.
     """
     return data.get(_phi2_key(coord_name), data["phi2"])
 
 
 def _valid_mask_key(coord_name):
-    """Convert a coordinate name into the ``data`` dict key used to look up
-    *that coordinate's own* full-length boolean valid-star mask -- e.g.
-    "pm1" -> "pm1_valid".
+    """Return the data key of a coordinate's valid-star mask, e.g. ``"pm1_valid"``.
 
-    Needed to scatter a ragged coordinate's (shorter) per-star log-probs
-    back into a full-length (``len(data["phi1"])``-shaped) array -- e.g. in
-    ``make_lp_dict``/``_make_lp_dict`` when computing total per-star
-    membership log-posteriors across a mixture's components, some of which
-    have coordinates (pm1/pm2/radial_velocity) that aren't measured for
-    every star. See ``_scatter_ragged_lp``.
+    Used to scatter a ragged coordinate's per-star values back to the full sample
+    (see `_scatter_ragged_lp`), e.g. when summing per-component log-posteriors
+    for membership probabilities.
     """
     name = coord_name if isinstance(coord_name, str) else "-".join(coord_name)
     return f"{name}_valid"
 
 
 def _scatter_ragged_lp(full_len, mask, ragged_values, fill_value=0.0):
-    """Scatter a ragged coordinate's per-star values back into a full-length
-    array, aligned with the original (unfiltered) star ordering.
+    """Scatter a ragged coordinate's per-star values back to the full sample.
 
     Parameters
     ----------
     full_len : int
-        Length of the full (unraveled) sample, e.g. ``len(data["phi1"])``.
-    mask : array of bool, shape (full_len,)
-        This coordinate's own valid-star mask (see `_valid_mask_key`) --
-        ``True`` at the positions (in the full sample) that survived into
-        the ragged subsample.
-    ragged_values : array, shape (mask.sum(),)
-        The ragged coordinate's own per-star values (e.g. log-probs),
-        already aligned with the *order* of ``True`` entries in ``mask``.
-    fill_value : float
-        Value used for stars that don't have this coordinate at all (e.g.
-        no radial-velocity measurement). Defaults to 0.0 so that a missing
-        coordinate simply contributes nothing to a summed total
-        log-posterior, rather than being (incorrectly) compared against a
-        value it doesn't have.
+        Length of the full sample, e.g. ``len(data["phi1"])``.
+    mask : array_like of bool, shape (full_len,)
+        The coordinate's valid-star mask (see `_valid_mask_key`).
+    ragged_values : jax.Array, shape (mask.sum(),)
+        Per-star values (e.g. log-probabilities) in the order of the True
+        entries of ``mask``.
+    fill_value : float, optional
+        Value for stars without this coordinate. Default 0, so a missing
+        coordinate adds nothing to a summed log-posterior.
 
     Returns
     -------
-    array, shape (full_len,)
+    jax.Array, shape (full_len,)
+        The values at their positions in the full sample.
     """
     full = jnp.full(full_len, fill_value, dtype=ragged_values.dtype)
     valid_idx = jnp.flatnonzero(mask, size=ragged_values.shape[0])
@@ -160,22 +171,25 @@ def _scatter_ragged_lp(full_len, mask, ragged_values, fill_value=0.0):
 
 
 def load_stream_isochrone(json_path):
-    """
-    Load the fixed SSP isochrone track produced by
-    ``scripts/generate_stream_isochrone.py`` (age=12 Gyr, [Fe/H]=-2.5,
-    matching ``cats.inputs.stream_inputs["GD-1"]``), for use as the
-    ``IsochroneCMD`` stream CMD term in ``make_stream_model_component``.
+    """Load a fixed stream isochrone track for the ``IsochroneCMD`` term.
 
-    Note: ``generate_stream_isochrone.py`` requires network access (to fetch
-    MIST grid data) that isn't available in every environment -- see that
-    script's docstring. If ``json_path`` doesn't exist, run it elsewhere and
-    copy the resulting ``*.json`` file here.
+    The json is written by each pipeline's isochrone step (e.g.
+    ``aau_isochrone.write_isochrone_json``) with keys ``abs_mag1``, ``abs_mag2``,
+    ``distmod_coeffs`` and optionally ``initial_mass``.
+
+    Parameters
+    ----------
+    json_path : str or path-like
+        The isochrone json.
 
     Returns
     -------
-    dict with keys "track_abs_mag", "track_color", "distmod_coeffs" (jnp
-    arrays), ready to be splatted into ``IsochroneCMD``'s fixed constructor
-    arguments (see how it's used below, bound via ``functools.partial``).
+    dict
+        ``track_abs_mag`` (absolute mag1), ``track_color`` (mag1 - mag2),
+        ``distmod_coeffs`` (distance-modulus polynomial in phi1, highest power
+        first) and, if present, ``track_mass`` (initial masses, used for an
+        IMF-weighted luminosity function). Bound into ``IsochroneCMD`` by
+        `make_stream_model_component`.
     """
     with open(json_path) as f:
         meta = json.load(f)
@@ -196,19 +210,33 @@ def make_mag_limit_selection_function(
     data, mag_key="PS_g", phi1_bin=10.0, quantile=0.98, width=0.15,
     min_stars=50,
 ):
-    """
-    Build a ``MagLimSelectionFunction`` (for ``make_stream_model_component``'s
-    ``selection_function=``) from the sample itself: the limiting magnitude
-    ``m_lim(phi1)`` (the 50%-completeness point of a logistic completeness
-    curve) is estimated per ``phi1_bin``-degree bin as the ``quantile`` of
-    ``data[mag_key]`` -- i.e. where the observed magnitude distribution ends.
-    This is an approximation for a sample with a hard faint cut (e.g. your
-    Gaia G < 20.5 cut, which is a soft edge in PS_g): ``quantile=0.98`` puts
-    ``m_lim`` just inside the edge, and ``width`` (mag) is the edge's
-    softness. m_lim is taken independent of phi2. Bins with fewer than
-    ``min_stars`` stars fall back to the global quantile. Check the printed
-    values against the cut you expect, or pass your own
-    ``MagLimSelectionFunction`` if you have a depth map.
+    """Build a ``MagLimSelectionFunction`` from the sample's own magnitude distribution.
+
+    The limiting magnitude m_lim(phi1) (50% point of a logistic completeness
+    curve) is the ``quantile`` of ``data[mag_key]`` in phi1 bins, i.e. where the
+    observed magnitude distribution ends. This approximates a sample with a soft
+    faint edge; m_lim is independent of phi2. Check the printed values against
+    the cut you expect, or pass your own selection function if you have a depth
+    map.
+
+    Parameters
+    ----------
+    data : dict
+        Ragged data with ``mag_key`` and the CMD coordinate's phi1/phi2 arrays.
+    mag_key : str, optional
+        Magnitude column. Default ``"PS_g"``.
+    phi1_bin : float, optional
+        Width of the phi1 bins, deg. Default 10.
+    quantile : float, optional
+        Quantile that sets m_lim. Default 0.98.
+    width : float, optional
+        Logistic width (softness of the edge), mag. Default 0.15.
+    min_stars : int, optional
+        Bins with fewer stars use the global quantile. Default 50.
+
+    Returns
+    -------
+    thalweg.distributions.MagLimSelectionFunction
     """
     import numpy as np
     from thalweg.distributions import MagLimSelectionFunction
@@ -237,7 +265,27 @@ def make_mag_limit_selection_function(
     )
 
 def get_bounds_and_grids(data, pawprint):
-    
+    """Coordinate bounds and plot grids from the data and a CATS pawprint.
+
+    The pm1/pm2 bounds are the union of the pawprint's proper-motion polygon and
+    the data range, so no background star is outside the truncation window of
+    the background pm mixtures.
+
+    Parameters
+    ----------
+    data : dict or astropy.table.Table
+        Run data with ``phi1``, ``phi2``, ``pm1``, ``pm2``,
+        ``radial_velocity``.
+    pawprint : object
+        A CATS pawprint with ``pmprint.vertices``.
+
+    Returns
+    -------
+    coord_bounds : dict
+        ``{coord: (lo, hi)}`` for phi1, phi2, pm1, pm2 and radial_velocity.
+    plot_grids : dict
+        ``{coord: linspace}`` (512 points in phi1, 128 otherwise).
+    """
     phi1_lim = (jnp.min(data['phi1']), jnp.max(data['phi1']))
     phi2_lim = (jnp.min(data['phi2']), jnp.max(data['phi2']))
 
@@ -292,6 +340,28 @@ def interpolate_stream_tracks(stream_data, phi1_lim):
     # ragged-plate behavior, see `_phi1_key`/`_coord_x` above) -- the two
     # arrays passed into each `binned_statistic` call just need to be the
     # same length and co-indexed, which is guaranteed either way.
+    """Rough stream tracks from binned means of the stream sample.
+
+    Each coordinate is averaged in phi1 bins (20 for phi2, 31 for the
+    kinematics) and interpolated with a cubic scipy spline. Used to initialize the
+    stream track and to locate the background's phi2 gap. Works with shared or
+    per-coordinate (ragged) phi1 arrays.
+
+    Parameters
+    ----------
+    stream_data : dict
+        Stream sample with ``phi2``, ``pm1``, ``pm2`` and ``radial_velocity``.
+    phi1_lim : tuple of float
+        phi1 range.
+
+    Returns
+    -------
+    dict
+        ``{"phi2", "pm1", "pm2", "radial_velocity"}`` to
+        `scipy.interpolate.InterpolatedUnivariateSpline`. Empty bins give NaN
+        (stream pipelines replace this function with a robust version, see
+        ``stream_models.install_robust_track_interpolation``).
+    """
     _phi2_stat = binned_statistic(_coord_x(stream_data, "phi2"), stream_data["phi2"], bins=jnp.linspace(phi1_lim[0], phi1_lim[1], 21))
     _phi2_interp = IUS(
         0.5 * (_phi2_stat.bin_edges[:-1] + _phi2_stat.bin_edges[1:]), _phi2_stat.statistic, ext=0, k=3
@@ -317,72 +387,79 @@ def interpolate_stream_tracks(stream_data, phi1_lim):
     return interp_dict
 
 def _make_jax_gap_center_spline(x_data, y_data, phi1_lim, n_bins=21, k=3):
-    """
-    Same phi1-binned-mean smoothing `interpolate_stream_tracks` uses, for
-    the phi2 gap-center track consumed by `LinearGradientSplineWithGap`.
+    """Binned-mean spline of the phi2 gap centre, as in `interpolate_stream_tracks`.
 
-    NOTE (reverted): this originally built the result with `jax_cosmo`'s
-    JAX-native spline instead of scipy's `IUS`, on the reasoning that
-    `gap_center_spl` gets called on `phi1` from inside
-    `LinearGradientSplineWithGap.log_prob`/`.sample` -- i.e. inside
-    numpyro's jitted/autodiff'd SVI loop -- and a plain scipy spline raises
-    `jax.errors.TracerArrayConversionError` there under `jax.jit`/`jax.grad`
-    in an isolated reproduction. In practice, on the real pipeline here,
-    switching to the JAX spline broke other code downstream that expects a
-    scipy `InterpolatedUnivariateSpline` object specifically (e.g. its
-    scipy-only methods/attributes), and going back to plain `IUS` is what
-    actually runs end to end -- so this is intentionally back to scipy for
-    now. Revisit if/when the downstream scipy-specific usage is updated to
-    tolerate (or is given) a JAX-native spline instead.
+    Originally built with a JAX-native spline (``jax_cosmo``) so it could be
+    traced inside the jitted SVI loop. That broke downstream code that expects a
+    scipy ``InterpolatedUnivariateSpline``, so it is back to scipy. Currently
+    unused (the call is commented out in `make_bkg_model_component`).
     """
     stat = binned_statistic(x_data, y_data, bins=jnp.linspace(phi1_lim[0], phi1_lim[1], n_bins))
     bin_centers = 0.5 * (stat.bin_edges[:-1] + stat.bin_edges[1:])
     return IUS(bin_centers, stat.statistic, k=k)
 
 def make_bkg_model_component(coords, knot_spacings, n_mixture, coord_bounds, data, stream_data=None, cmd_flow=None, cmd_norm_stats=None, phi2_poly_degree=1, gap_renormalize=True):
-    '''
-    gap_renormalize : bool
-        Whether the background phi2 term divides its density by ``1 - P_gap``
-        (default True: original behavior, correct for FITTING to gap-excised
-        ``bkg_data``). Pass False for the background component that goes into
-        the bkg+stream mixture and is evaluated on ``run_data`` (which still
-        contains the corridor) -- otherwise the bkg density is over-normalized
-        by ``1/(1 - P_gap)`` and the fitted stream fraction is biased low. See
-        ``LinearGradientSplineWithGap``'s ``gap_renormalize`` docstring.
-    phi2_poly_degree : {1, 2}
-        Degree of the background's phi2 density polynomial (in the Legendre
-        basis, per phi1 knot). 1 (default) is the original
-        ``LinearGradientSplineWithGap`` (tilt ``a_vals`` only). 2 uses
+    """Build the background ModelComponent.
+
+    * phi1: ``IndependentGMM`` with one component per knot (fixed locations,
+      fitted scales and weights).
+    * phi2: ``LinearGradientSplineWithGap`` (or the quadratic version) with a gap
+      over the stream corridor.
+    * pm1, pm2, radial_velocity: ``TruncatedNormal1DSplineMixture`` with
+      ``n_mixture`` components whose locations, scales and weights are splines
+      in phi1.
+    * CMD (optional): the pretrained background flow, evaluated once and frozen
+      (`cmd_flow_density.FrozenLogProb`). To sample from the flow (e.g. for CMD
+      plots), build a `cmd_flow_density.CalibratedFlowDensity` directly.
+
+    Parameters
+    ----------
+    coords : sequence of str
+        Coordinates to model besides phi1 (any of ``"phi2"``, ``"pm1"``,
+        ``"pm2"``, ``"radial_velocity"``).
+    knot_spacings : sequence of float
+        Knot spacings in phi1 for (phi1, phi2, pm1, pm2, radial_velocity).
+    n_mixture : int
+        Number of mixture components for the kinematic coordinates.
+    coord_bounds : dict
+        ``{coord: (lo, hi)}`` truncation limits.
+    data : dict
+        Background data in the ragged format.
+    stream_data : dict, optional
+        The stream-member sample. Required if ``"phi2"`` is in ``coords``: its
+        binned phi2 track locates the gap. Do not pass ``data`` here: the
+        background sample has the corridor removed, so its track says nothing
+        about where the corridor is. The gap half width is
+        ``DEFAULT_GAP_HALF_WIDTH``; pipelines set their own after building the
+        component.
+    cmd_flow : flowjax distribution, optional
+        Pretrained phi1-conditioned CMD flow (``pretrain_bkg_cmd_flow.load_flow``).
+    cmd_norm_stats : dict, optional
+        Its standardization statistics. Both are needed for a CMD term, and then
+        ``data`` must have the magnitude columns.
+    phi2_poly_degree : {1, 2}, optional
+        Degree of the phi2 density polynomial (Legendre basis, per knot). 1
+        (default) is ``LinearGradientSplineWithGap`` (tilt ``a_vals``); 2 is
         ``QuadraticGradientSplineWithGap``, which adds a curvature spline
-        ``b_vals`` (new sampled site; init to zeros to start from the linear
-        model, e.g. ``bkg_init_params['phi2']['b_vals'] = jnp.zeros(n_phi2_knots)``).
-    stream_data:
-        Required if ``'phi2' in coords`` (the background phi2 term is a
-        ``LinearGradientSplineWithGap``, which needs to know where the
-        on-sky-masked corridor sits). Must be the actual stream-member
-        sample -- NOT ``data`` (the background-only sample this function is
-        otherwise fit on). ``data`` has, by construction, had the corridor
-        already excluded from it, so using it to estimate *where the
-        corridor is* silently gives the wrong location: it just tracks
-        whatever background stars happen to remain on either side, which
-        has no principled relationship to the actual excluded region. Using
-        the real stream track (or, more precisely, the on-sky mask/pawprint
-        geometry used to build ``data`` in the first place) is what
-        `LinearGradientSplineWithGap`'s docstring means by deriving the gap
-        location "from the known selection/mask geometry ... not from a
-        fitted stream track" -- ``stream_data``'s own (observed, not SVI-fit)
-        track is used here as a close, already-available proxy for that.
-    cmd_flow, cmd_norm_stats (optional):
-        A pretrained, phi1-conditioned flowjax flow and its accompanying
-        normalization stats (as produced/saved by
-        ``pretrain_bkg_cmd_flow.py`` / loaded via its ``load_flow``), used to
-        add a probabilistic photometric (mag1, mag2) term to the
-        background model. If either is None (the default), no CMD term is added
-        and this function behaves exactly as before. When provided, ``data``
-        must also include magnitude columns (aligned with "phi1", etc.).
-    '''
+        ``b_vals`` (initialize with zeros to start from the linear model).
+    gap_renormalize : bool, optional
+        Whether the phi2 term divides by ``1 - P_gap``. True (default) is right
+        when fitting the gap-excised ``bkg_data``. Pass False for the background
+        in the background + stream mixture evaluated on ``run_data`` (which
+        contains the corridor); otherwise the background density is
+        over-normalized and the stream fraction is biased low.
 
+    Returns
+    -------
+    thalweg.ModelComponent
+        The component, named ``"background"``.
 
+    Raises
+    ------
+    ValueError
+        If ``"phi2"`` is modelled without ``stream_data``, or
+        ``phi2_poly_degree`` is not 1 or 2.
+    """
     phi1_lim = coord_bounds['phi1']
     if 'phi2' in coords: phi2_lim = coord_bounds['phi2']
     if 'pm1' in coords: pm1_lim = coord_bounds['pm1']
@@ -589,7 +666,7 @@ def make_bkg_model_component(coords, knot_spacings, n_mixture, coord_bounds, dat
     return bkg_model
 
 def _expand_prior(d, n):
-    """``d`` for a scalar parameter (n=None), or n independent copies."""
+    """``d`` for a scalar parameter (``n`` None), or ``n`` independent copies."""
     return d if n is None else d.expand([int(n)])
 
 
@@ -599,70 +676,68 @@ def make_stream_model_component(
     off_track_scale=0.3, dm_offset_bound=1.0, color_offset_bound=0.2,
     color_scale_max=0.2, dm_offset_knots=None, dm_offset_scale=0.3,
 ):
-    '''
-    off_track_scale : float | None
-        ``IsochroneCMD``'s ``off_track_scale`` (mag): smooth, steep penalty for
-        stars whose implied absolute magnitude is beyond the track's ends,
-        instead of the old constant (free, unnormalized) density with
-        straight-through gradients. Default 0.3; ``None`` = old behavior.
-    dm_offset_bound, color_offset_bound, color_scale_max : float | None
-        Hard bounds (mag) on the CMD nuisance parameters' priors:
-        ``dm_offset`` in +/-dm_offset_bound, ``color_offset`` in
-        +/-color_offset_bound, ``color_scale`` in (5e-3, color_scale_max).
-        Without bounds, a stream-only fit on a contaminated sample can slide
-        ``dm_offset`` to many mag and inflate ``color_scale`` into a broad
-        outlier blob (observed: dm_offset = -16). ``None`` = unbounded (old).
-    dm_offset_knots : array | None
-        phi1 knots of a phi1-dependent distance-modulus offset (a spline
-        through one ``dm_offset`` per knot, see ``IsochroneCMD``'s
-        ``dm_knots``), so the fit can change the shape of the fixed
-        distance track and not only shift it. ``None`` (default) = one
-        constant offset.
-    dm_offset_scale : float
-        Width (mag) of the Normal(0, scale) prior on ``dm_offset`` (on each
-        knot value if ``dm_offset_knots`` is given), truncated at
-        +/-dm_offset_bound.
-    luminosity_function : None | "kroupa" | "salpeter" | dict
-        Marginal density of the stream's CMD term in absolute magnitude (only
-        has an effect if ``stream_isochrone`` is provided). ``"kroupa"``
-        (default) / ``"salpeter"`` / ``dict(slopes=(...), breaks=(...))``
-        weight the isochrone track by an initial mass function
-        (``dN/dM = xi(m)|dm/dM|``, slopes alpha_i with ``xi ~ m^-alpha_i``;
-        Kroupa = slopes (0.3, 1.3, 2.3), breaks (0.08, 0.5) Msun; Salpeter =
-        slope 2.35) instead of the old flat-in-absolute-magnitude density.
-        The flat density puts most of the stream's CMD mass at sparse bright
-        magnitudes and under-weights the faint main sequence where nearly all
-        observed stream stars are, which pushes the fitted stream fraction
-        toward zero. Needs ``stream_isochrone["track_mass"]`` (re-run
-        ``load_stream_isochrone`` on a json from
-        ``generate_stream_isochrone.py``, which saves ``initial_mass``); if
-        missing, falls back to flat with a warning. Pass ``None`` for the old
-        flat behavior.
-    stream_isochrone (optional):
-        A dict as returned by ``load_stream_isochrone`` (fixed
-        "track_abs_mag", "track_color", "distmod_coeffs" arrays), used to add
-        a probabilistic single-stellar-population (SSP) isochrone CMD
-        (color, absolute magnitude) term to the stream model, following the
-        stream CMD approach of Starkman et al. 2025 -- a fixed isochrone
-        track shape (see ``scripts/generate_stream_isochrone.py``) shifted
-        along phi1 by the fixed Valluri et al. 2024 apparent
-        distance-modulus track, with a fit intrinsic color scatter. If None
-        (the default), no CMD term is added and this function behaves
-        exactly as before. When provided, ``data`` must also include
-        magnitude columns (aligned with "phi1", etc.).
-    selection_function (optional):
-        A fixed, pretrained ``MagLimSelectionFunction`` (see
-        ``thalweg.distributions.selection_function``), used to
-        correct the ``IsochroneCMD`` stream CMD term for survey
-        incompleteness at faint magnitudes -- see that class's and
-        ``IsochroneCMD``'s docstrings for the full reasoning. Only has any
-        effect if ``stream_isochrone`` is also provided. Defaults to None,
-        in which case this function behaves exactly as before (no
-        selection correction, no extra phi2 conditioning array needed) --
-        so existing calls/notebooks don't need to change at all unless you
-        want to turn this on.
-    '''
+    """Build the stream ModelComponent.
 
+    * phi1: ``IndependentGMM`` with one component per knot.
+    * phi2, pm1, pm2, radial_velocity: ``TruncatedNormalSpline`` (track and
+      width as splines in phi1), started from `interpolate_stream_tracks`.
+    * CMD (optional): ``IsochroneCMD``, a fixed single-population isochrone
+      shifted along phi1 by the distance-modulus track, with fitted colour
+      scatter and offsets (the stream CMD approach of Starkman et al. 2025),
+      optionally corrected by a selection function.
+
+    Parameters
+    ----------
+    knot_spacings : sequence of float
+        Knot spacings in phi1 for (phi1, phi2, pm1, pm2, radial_velocity).
+    coord_bounds : dict
+        ``{coord: (lo, hi)}`` truncation limits.
+    data : dict
+        Stream sample in the ragged format (with magnitude columns if
+        ``stream_isochrone`` is given).
+    rv_min, rv_max : float
+        Unused; kept for the call signature (the RV knots used to be a grid in
+        km/s and are now on the phi1 grid like the others).
+    stream_isochrone : dict, optional
+        Output of `load_stream_isochrone`. If None (default), no CMD term.
+    selection_function : object, optional
+        A fixed selection function with ``log_S(mag, phi1, phi2)``, e.g.
+        ``thalweg.distributions.MagLimSelectionFunction`` or
+        ``gaia_completeness.TabulatedSelectionFunction``, that corrects the CMD
+        term for incompleteness at faint magnitudes. Only used with
+        ``stream_isochrone``; adds the phi2 conditioning array.
+    luminosity_function : {"kroupa", "salpeter", None} or dict, optional
+        Density of the CMD term along the track. ``"kroupa"`` (default; slopes
+        0.3, 1.3, 2.3 with breaks 0.08, 0.5 Msun), ``"salpeter"`` (slope 2.35) or
+        ``dict(slopes=..., breaks=...)`` weight the track by an IMF; this needs
+        ``stream_isochrone["track_mass"]`` and falls back to flat (with a
+        warning) without it. ``None`` is flat in absolute magnitude, which puts
+        most of the mass at sparse bright magnitudes and pushes the stream
+        fraction towards zero.
+    off_track_scale : float or None, optional
+        ``IsochroneCMD``'s ``off_track_scale`` (mag): a smooth, steep penalty for
+        stars whose implied absolute magnitude is beyond the ends of the track.
+        Default 0.3; None keeps the old constant density.
+    dm_offset_bound, color_offset_bound, color_scale_max : float or None, optional
+        Hard bounds (mag) on the CMD nuisance parameters: ``dm_offset`` within
+        +/- ``dm_offset_bound`` (default 1), ``color_offset`` within
+        +/- ``color_offset_bound`` (default 0.2), ``color_scale`` in
+        (5e-3, ``color_scale_max``) (default 0.2). Without bounds, a stream-only
+        fit on a contaminated sample can slide ``dm_offset`` by many magnitudes.
+        None means unbounded.
+    dm_offset_knots : array_like, optional
+        phi1 knots of a phi1-dependent distance-modulus offset (one
+        ``dm_offset`` per knot, see ``IsochroneCMD``'s ``dm_knots``). None
+        (default) is one constant offset.
+    dm_offset_scale : float, optional
+        Width (mag) of the Normal(0, scale) prior on each ``dm_offset``,
+        truncated at +/- ``dm_offset_bound``. Default 0.3.
+
+    Returns
+    -------
+    thalweg.ModelComponent
+        The component, named ``"stream"``.
+    """
     phi1_lim = coord_bounds['phi1']
     phi2_lim = coord_bounds['phi2']
     pm1_lim  = coord_bounds['pm1']
@@ -857,15 +932,26 @@ def make_stream_model_component(
     return stream_model
 
 def make_stream_track(stream_model, stream_params, coords=("pm1", "pm2", "radial_velocity")):
-    """Build the fitted stream's phi1-dependent (loc, scale) track for each coord.
+    """Fitted stream track (loc, scale) as functions of phi1, per coordinate.
 
-    Evaluates the stream's own `TruncatedNormalSpline` interpolants (same knots,
-    spline order, endpoint handling and clipping as the model uses) from the
-    fitted per-knot `loc_vals`/`scale_vals` in ``stream_params`` (e.g.
-    ``no_off_params["stream"]``). Pass the result as ``stream_track`` to
-    `make_offtrack_model_component`.
+    Evaluates the stream's own ``TruncatedNormalSpline`` interpolants (same
+    knots, spline order, endpoint handling and clipping as the model) from the
+    fitted per-knot ``loc_vals`` and ``scale_vals``. Pass the result as
+    ``stream_track`` to `make_offtrack_model_component`.
 
-    Returns ``{coord: callable(phi1) -> (loc, scale)}``.
+    Parameters
+    ----------
+    stream_model : thalweg.ModelComponent
+        The stream component.
+    stream_params : dict
+        Nested stream parameters, e.g. ``no_off_params["stream"]``.
+    coords : sequence of str, optional
+        Coordinates. Default ``("pm1", "pm2", "radial_velocity")``.
+
+    Returns
+    -------
+    dict
+        ``{coord: callable(phi1) -> (loc, scale)}``.
     """
     from jax_cosmo.scipy.interpolate import InterpolatedUnivariateSpline as JIUS
 
@@ -897,13 +983,25 @@ def make_stream_track(stream_model, stream_params, coords=("pm1", "pm2", "radial
 
 
 def evaluate_stream_track_at_nodes(stream_track, offtrack_phi12_locs, min_sigma=None):
-    """Per-node (center, sigma) of the stream track at each off-track node's phi1.
+    """Stream track (centre, sigma) at the phi1 of each off-track node.
 
-    ``offtrack_phi12_locs`` is the (K, 2) array returned by
-    `make_offtrack_model_component`. Returns ``{coord: (center (K,), sigma (K,))}``
-    with the same ``min_sigma`` floor that `make_offtrack_model_component` applies
-    -- use it to build in-bounds initial values for the off-track
-    ``loc_vals``/``scale_vals``.
+    Applies the same ``min_sigma`` floor as `make_offtrack_model_component`; use
+    it to build starting values for the off-track ``loc_vals`` and
+    ``scale_vals`` that are inside the per-node bounds.
+
+    Parameters
+    ----------
+    stream_track : dict
+        Output of `make_stream_track`.
+    offtrack_phi12_locs : array_like, shape (K, 2)
+        Node positions returned by `make_offtrack_model_component`.
+    min_sigma : dict, optional
+        Per-coordinate floor on sigma.
+
+    Returns
+    -------
+    dict
+        ``{coord: (center (K,), sigma (K,))}``.
     """
     min_sigma = min_sigma or {}
     phi1 = jnp.asarray(offtrack_phi12_locs)[:, 0]
@@ -917,9 +1015,21 @@ def evaluate_stream_track_at_nodes(stream_track, offtrack_phi12_locs, min_sigma=
 def _se_kernel_cholesky(locs, length_scale, amplitude, jitter=1e-6):
     """Cholesky factor of a squared-exponential kernel over node positions.
 
-    locs : (K, D) node positions. length_scale : scalar or (D,) per-axis
-    length scales (same units as locs). amplitude : the GP's marginal std.
-    Returns L with L @ L.T = A^2 exp(-0.5 sum_d ((x_i - x_j)/l_d)^2) + jitter*A^2*I.
+    Parameters
+    ----------
+    locs : array_like, shape (K, D)
+        Node positions.
+    length_scale : float or array_like, shape (D,)
+        Per-axis length scales, in the units of ``locs``.
+    amplitude : float
+        Marginal standard deviation of the GP.
+    jitter : float, optional
+        Diagonal jitter relative to ``amplitude**2``. Default 1e-6.
+
+    Returns
+    -------
+    jax.Array, shape (K, K)
+        ``L`` with ``L @ L.T = A^2 exp(-0.5 sum_d ((x_i - x_j) / l_d)^2) + jitter A^2 I``.
     """
     locs = jnp.asarray(locs, dtype=float)
     ls = jnp.broadcast_to(jnp.asarray(length_scale, dtype=float), (locs.shape[1],))
@@ -930,22 +1040,26 @@ def _se_kernel_cholesky(locs, length_scale, amplitude, jitter=1e-6):
 
 
 def _gp_categorical_logits(z, mean, chol):
-    """Whitened GP node log-amplitudes -> categorical over nodes.
+    """Categorical over nodes with GP log-weights ``mean + L z``.
 
-    logits = mean + L z with z ~ Normal(0, 1)^K, so the logits are a GP draw
-    with the kernel whose Cholesky factor is L. Module-level (not a lambda)
-    so models that use it can be pickled.
+    With ``z ~ Normal(0, 1)^K`` the logits are a GP draw with kernel Cholesky
+    factor ``L``. Module-level (not a lambda) so models that use it can be
+    pickled.
     """
     return dist.CategoricalLogits(logits=mean + chol @ z)
 
 
 def _clip_loc_window(center, half_width, lim, degenerate_frac=0.05):
-    """Clip the per-node window center +/- half_width to lim = (lo, hi).
+    """Clip each node's window ``center +/- half_width`` to ``lim = (lo, hi)``.
 
-    Returns (center', half_width', low', high'). Nodes whose window already
-    lies inside lim keep exactly their input values (bit-identical). A node
-    whose window lies wholly outside lim gets a narrow window at the nearest
-    bound, half width min(half_width, degenerate_frac * (hi - lo)).
+    Nodes whose window is inside ``lim`` keep their values exactly. A window
+    wholly outside ``lim`` becomes a narrow window at the nearest bound, half
+    width ``min(half_width, degenerate_frac * (hi - lo))``.
+
+    Returns
+    -------
+    center, half_width, low, high : jax.Array
+        The clipped windows.
     """
     center = jnp.asarray(center)
     half_width = jnp.asarray(half_width)
@@ -967,11 +1081,11 @@ def _clip_loc_window(center, half_width, lim, degenerate_frac=0.05):
 
 
 def _gp_windowed_offset(z, center, half_width, chol):
-    """Whitened GP -> per-node value inside center +/- half_width.
+    """Map a whitened GP to per-node values inside ``center +/- half_width``.
 
-    value_k = center_k + half_width_k * tanh((L z)_k). The tanh keeps every
+    ``value_k = center_k + half_width_k * tanh((L z)_k)``. The tanh keeps every
     node strictly inside its window while neighbouring nodes stay correlated
-    through L; near the center tanh(x) ~ x, so with amplitude 1/n_sigma the
+    through ``L``. Near the centre tanh(x) ~ x, so with amplitude 1/n_sigma the
     prior is close to Normal(center, half_width / n_sigma) per node.
     """
     return center + half_width * jnp.tanh(chol @ z)
@@ -1006,194 +1120,141 @@ def make_offtrack_model_component(
     clip_loc_window=True,
     exclude_locs=None,
 ):
-    '''
-    offtrack_dx: [offtrack_phi1_dx, offtrack_phi2_dx]
-        Sets the spacing (and therefore number of nodes) of the phi1 and
-        phi2 grid axes, respectively. For ``lattice="rectangular"`` the full
-        offtrack spatial grid is the K1 x K2 meshgrid of the two axes' node
-        sets (K = K1 * K2 total nodes); each axis's own dx also seeds that
-        axis's per-node width prior (how tightly each node is expected to be
-        localized around its grid location) unless ``fixed_scales=True``.
-        For ``lattice="diamond"`` see below.
+    """Build the off-track ModelComponent: a lattice of (phi1, phi2) nodes.
 
-    lattice : {"rectangular", "diamond"}
-        Spatial node layout. ``"rectangular"`` (default) is the original
-        meshgrid, unchanged. ``"diamond"`` is a 45-degree-rotated
-        (checkerboard / staggered-row) lattice: nodes sit at
-        ``(phi1_min + i*dx1/2, phi2_min + j*dx2/2)`` for all (i, j) with
-        i + j even, so same-row neighbors are ``dx1`` apart (matching a
-        rectangular row) but every node's nearest neighbors are the four
-        diagonal ones at ``(+/-dx1/2, +/-dx2/2)`` -- twice the node density of
-        the rectangular grid at the same ``offtrack_dx`` (so pass larger dx
-        for the same K), and better coverage of diagonal off-track features.
-        Unlike the rectangular grid, the diamond lattice spans the full
-        phi1/phi2 bounds (including the edge rows/columns).
-    fixed_scales : bool
-        If False (default; original behavior), each node's 2D width is a
-        sampled parameter with a TruncatedNormal prior centered on dx. If
-        True, the widths are FIXED (not sampled) at
-        ``sigma_frac * (dx1, dx2)`` for the rectangular lattice or
-        ``sigma_frac * (dx1/2, dx2/2)`` for the diamond lattice (i.e. in
-        units of the lattice's half-spacings per axis), leaving only the
-        node weights as fitted spatial parameters. ``sigma_frac ~ 1`` gives
-        roughly ripple-free summed Gaussians on the diamond lattice.
-    sigma_frac : float
-        See ``fixed_scales``. Ignored if ``fixed_scales`` is False.
-    weight_prior : {"dirichlet", "softmax"}
-        Prior on the K node weights. ``"dirichlet"`` (default; original
-        behavior) is ``Dirichlet(1, ..., 1)`` (sampled through AutoNormal's
-        order-dependent stick-breaking transform; poorly conditioned and
-        gradient-saturating at large K). ``"softmax"`` instead samples
-        iid ``Normal(0, logit_scale)`` log-amplitudes and sets
-        ``weights = softmax(log_amplitudes)`` (`dist.CategoricalLogits`):
-        symmetric in the nodes, no ordering dependence, and a non-saturating
-        Normal restoring pull on every node. NOTE the sampled site is then
-        named for logits, so any init/packed params for
-        ``("phi1","phi2")``'s ``"mixing_distribution"`` must be log-amplitudes
-        (e.g. zeros for uniform weights), NOT probabilities.
-    logit_scale : float
-        Std of the iid Normal log-amplitude prior when
-        ``weight_prior="softmax"`` (weight dynamic range ~ exp(+/-2*scale)).
-        Also the default ``gp_amplitude`` for ``weight_prior="gp"``.
+    The spatial density is a joint 2D ``IndependentGMM`` over the K nodes, so
+    off-track stars are not confined to one phi2 track at a given phi1. pm1, pm2
+    and radial_velocity are each a ``TruncatedNormalGMMConditional`` with free
+    per-node values that share the spatial nodes' weights, locations and scales
+    (``FromDist(("phi1", "phi2"))``) to compute each star's responsibilities, so
+    two nodes at the same phi1 but different phi2 have independent kinematics. If
+    the stream has a CMD term, the off-track component reuses it unchanged
+    (``ComponentMixtureModel`` needs the same coordinates in every component).
 
-    weight_prior="gp" : Gaussian-process-correlated node weights
-        Like ``"softmax"`` (``weights = softmax(logits)``), but the logits are
-        a GP over the node positions instead of iid:
-        ``logits = gp_mean + L z`` with ``z ~ Normal(0, 1)^K`` and ``L`` the
-        Cholesky factor of a squared-exponential kernel (amplitude
-        ``gp_amplitude``, per-axis ``gp_length_scale`` in degrees of
-        (phi1, phi2)). Neighbouring nodes then share information, so sparse
-        regions borrow from nearby ones and the off-track map is smooth on
-        scales of ``gp_length_scale``. The sampled site is still
-        ``("phi1","phi2")``'s ``"mixing_distribution"``, but it now holds the
-        whitened ``z`` (init with zeros = weights ``softmax(gp_mean)``).
-        Keep the node spacing at or below ~half the length scale so the GP is
-        resolved; past that, finer grids barely change the fit.
-    gp_length_scale : float or (2,) array, required for weight_prior="gp"
-        Correlation length of the node log-weights along (phi1, phi2), deg.
+    Parameters
+    ----------
+    offtrack_dx : sequence of float
+        ``[phi1_dx, phi2_dx]``: node spacing along each axis. For the
+        rectangular lattice the nodes are the K1 x K2 meshgrid of the two axes,
+        and each dx also sets that axis's node-width prior (unless
+        ``fixed_scales``).
+    stream_model : thalweg.ModelComponent
+        The stream component (for the CMD term).
+    coord_bounds : dict
+        ``{coord: (lo, hi)}`` limits.
+    data : dict
+        Full ragged data, so each kinematic coordinate is conditioned on its own
+        stars' (phi1, phi2).
+    stream_kinematics : dict, optional
+        ``{coord: (mean, std)}`` for any of pm1/pm2/radial_velocity: every
+        node's ``loc_vals`` prior is a TruncatedNormal at ``mean`` truncated to
+        ``mean +/- n_sigma * std``. Coordinates not given (and not in
+        ``stream_track``) get a uniform prior over their bounds.
+    n_sigma : float, optional
+        Half width, in stream dispersions, of the window for coordinates in
+        ``stream_kinematics`` or ``stream_track``. Default 3.
+    lattice : {"rectangular", "diamond"}, optional
+        Node layout. ``"rectangular"`` (default) is the meshgrid.
+        ``"diamond"`` is a staggered lattice with nodes at
+        ``(phi1_min + i dx1/2, phi2_min + j dx2/2)`` for i + j even: same-row
+        neighbours are dx1 apart, nearest neighbours are diagonal, the node
+        density is twice the rectangular one at the same dx, and the lattice
+        spans the full bounds.
+    fixed_scales : bool, optional
+        If False (default), each node's 2D width is sampled with a
+        TruncatedNormal prior centred on dx. If True, the widths are fixed at
+        ``sigma_frac * (dx1, dx2)`` (rectangular) or
+        ``sigma_frac * (dx1/2, dx2/2)`` (diamond), and only the weights are
+        fitted spatially.
+    sigma_frac : float, optional
+        See ``fixed_scales``. ~1 gives nearly ripple-free sums on the diamond
+        lattice. Default 1.
+    weight_prior : {"dirichlet", "softmax", "gp"}, optional
+        Prior on the node weights:
+
+        * ``"dirichlet"`` (default): Dirichlet(1, ..., 1). Poorly conditioned
+          at large K under AutoNormal's stick-breaking transform.
+        * ``"softmax"``: iid Normal(0, ``logit_scale``) log-amplitudes, weights
+          = softmax. Symmetric in the nodes. The sampled
+          ``mixing_distribution`` site then holds log-amplitudes (init zeros),
+          not probabilities.
+        * ``"gp"``: logits = ``gp_mean + L z`` with ``z ~ Normal(0, 1)^K`` and
+          ``L`` the Cholesky factor of a squared-exponential kernel over the
+          node positions. Neighbouring nodes share information and the map is
+          smooth on scales of ``gp_length_scale``. The site holds the whitened
+          ``z`` (init zeros = weights softmax(gp_mean)). Keep the node spacing
+          at or below about half the length scale.
+    logit_scale : float, optional
+        Std of the softmax log-amplitude prior; also the default
+        ``gp_amplitude``. Default 2.
+    stream_track : dict, optional
+        Output of `make_stream_track`. For each coordinate in it (takes
+        precedence over ``stream_kinematics``), node k's ``loc_vals`` gets a
+        hard window ``center_k +/- n_sigma sigma_k`` around the stream track at
+        the node's phi1, with a TruncatedNormal(center_k, sigma_k) prior inside.
+        ``scale_vals[k]`` is TruncatedNormal(sigma_k, sigma_k) on
+        ``[0.05 sigma_k, track_scale_max_factor sigma_k]``. Starting values must
+        be inside these bounds; see `evaluate_stream_track_at_nodes`.
+    track_min_sigma : dict, optional
+        Per-coordinate floor on sigma_k.
+    track_scale_max_factor : float or None, optional
+        Upper bound of the node scales in units of sigma_k; None for no bound.
+        Default 3.
+    gp_length_scale : float or array_like of shape (2,)
+        Correlation length (deg) of the node log-weights along (phi1, phi2).
+        Required for ``weight_prior="gp"``.
     gp_amplitude : float, optional
         Marginal std of the GP log-weights. Defaults to ``logit_scale``.
-    gp_mean : None, float, or (K,) array
-        Prior mean of the node log-weights (only differences between nodes
-        matter). E.g. a value that falls off with distance from the stream's
-        phi2 track localizes the off-track component near the stream unless
-        the data demand otherwise. Default None (zero mean).
-    gp_jitter : float
-        Diagonal jitter, relative to ``gp_amplitude**2``, for the Cholesky.
-    kinematics_gp : bool
-        If True (requires ``stream_track``), each node's pm1/pm2/rv
-        ``loc_vals`` become a GP-correlated offset from the stream track that
-        is squashed into the same hard window as before:
-        ``loc_k = center_k + n_sigma*sigma_k*tanh((L z)_k)``, ``z ~ N(0,1)``.
-        The window is unchanged, but nearby nodes now move together. The
-        sampled ``loc_vals`` site holds ``z`` (init with zeros = every node on
-        the stream track). ``scale_vals`` keep their independent priors.
-    kinematics_gp_length_scale : float or (2,) array, optional
-        Length scale for the kinematics GP; defaults to ``gp_length_scale``.
-    precompute_anchors : bool
-        Only used with ``fixed_scales=True`` (the spatial node densities are
-        then constant). If True (default), each kinematic coordinate's
-        ``log N_k(phi1, phi2)`` for its own stars is computed once (see
-        `thalweg.distributions.PrecomputedAnchors`) instead of on
-        every SVI step; pm1/pm2 share one copy when they cover the same stars.
-        Exact; the arrays are not saved into pickled guides/results.
-    compute_dtype : dtype or None
-        dtype for the per-(star, node) arithmetic of the pm1/pm2/rv terms
-        (default ``jnp.float32``: ~2x faster per step, log-likelihood changes
-        by ~1e-8 relative). None keeps float64.
+    gp_mean : float or array_like of shape (K,), optional
+        Prior mean of the log-weights (only differences matter), e.g. a value
+        that falls off away from the track. Default zero.
+    gp_jitter : float, optional
+        Diagonal jitter relative to ``gp_amplitude**2``. Default 1e-6.
+    kinematics_gp : bool, optional
+        If True (requires ``stream_track``), each node's kinematic ``loc_vals``
+        are a GP-correlated offset from the track inside the same hard window,
+        ``loc_k = center_k + n_sigma sigma_k tanh((L z)_k)``. The sampled site
+        holds ``z`` (init zeros = every node on the track); ``scale_vals`` keep
+        independent priors. Default False.
+    kinematics_gp_length_scale : float or array_like, optional
+        Length scale of the kinematics GP. Defaults to ``gp_length_scale``.
     kinematics_gp_amplitude : float, optional
-        GP std before the tanh. Defaults to ``1/n_sigma``, which makes the
-        prior close to the old per-node ``TruncatedNormal(center_k, sigma_k)``
-        near the track.
-
-    data : dict
-        The full per-coordinate data dict (as built by `table_to_arrays` /
-        `_table_to_ragged_data`), needed here so pm1/pm2/radial_velocity can
-        each be conditioned on *their own* valid-star (phi1, phi2) pairs via
-        `_coord_x`/`_coord_x2` -- see the NOTE below.
-
-    stream_kinematics : dict[str, tuple[float, float]], optional
-        Maps any of "pm1", "pm2", "radial_velocity" to a (mean, std) pair
-        giving the stream's own derived/fitted value for that coordinate
-        (e.g. computed from an earlier no-offtrack joint bkg+stream fit --
-        see `no_off_params["stream"]` in the Stage 4 notebook). When a
-        coordinate is present here, every offtrack node's own loc_vals prior
-        for that coordinate is a `TruncatedNormal` centered at `mean` and
-        truncated to `mean +/- n_sigma*std` -- i.e. each node is encouraged
-        to stay close to (but not forced identical to) the stream's fit,
-        while still allowed to differ from node to node (and from the
-        stream). Any of "pm1"/"pm2"/"radial_velocity" *not* present in this
-        dict falls back to an uninformative prior spanning that coordinate's
-        own bounds. Default None (no coordinates recentered).
-    n_sigma : float
-        Width (in standard deviations) of the truncation window used for any
-        coordinate provided via `stream_kinematics` or `stream_track`.
-        Default 3.0.
-
-    stream_track : dict[str, callable], optional
-        Output of `make_stream_track`: maps "pm1"/"pm2"/"radial_velocity" to a
-        callable ``phi1 -> (loc, scale)`` giving the fitted stream's local
-        track and dispersion. For every coordinate present here (this takes
-        precedence over `stream_kinematics`), node k's ``loc_vals[k]`` gets a
-        HARD window ``center_k +/- n_sigma * sigma_k`` where center_k/sigma_k
-        are the stream's track and dispersion evaluated at the node's own
-        phi1 -- so off-track kinematics can never stray from the local stream
-        kinematics by more than ``n_sigma`` stream dispersions. The prior is
-        ``TruncatedNormal(center_k, sigma_k)`` inside that window. Node
-        ``scale_vals[k]`` is ``TruncatedNormal(sigma_k, sigma_k)`` on
-        ``[0.05 sigma_k, track_scale_max_factor * sigma_k]`` (set
-        ``track_scale_max_factor=None`` for no upper bound), since an arbitrarily
-        broad node would otherwise reach well outside the window. Initial
-        values must lie inside these per-node bounds; see
-        `evaluate_stream_track_at_nodes`.
-    track_min_sigma : dict[str, float], optional
-        Per-coordinate floor on sigma_k for `stream_track` (e.g. when the
-        stream's fitted dispersion is clipped to tiny values). Default none.
-    track_scale_max_factor : float or None
-        See `stream_track`. Default 3.0.
+        GP std before the tanh. Defaults to ``1 / n_sigma``, which is close to
+        the per-node TruncatedNormal prior near the track.
+    precompute_anchors : bool, optional
+        With ``fixed_scales=True`` only: compute each kinematic coordinate's
+        ``log N_k(phi1, phi2)`` for its stars once
+        (``thalweg.distributions.PrecomputedAnchors``) instead of every step;
+        pm1 and pm2 share one copy when they cover the same stars. Exact.
+        Default True.
+    compute_dtype : dtype or None, optional
+        dtype of the per-(star, node) arithmetic of the kinematic terms. Default
+        float32 (about 2x faster, relative log-likelihood change ~1e-8); None
+        keeps float64.
     phi2_track : callable, optional
-        phi1 -> phi2 of the stream track (e.g.
-        ``interpolate_stream_tracks(stream_data, phi1_lim)["phi2"]``, the same
-        track that initializes the stream-only model). Used with
-        `max_track_dphi2` to keep only nodes near the track.
+        phi1 -> phi2 of the stream track, used with ``max_track_dphi2``.
     max_track_dphi2 : float, optional
-        If set (with `phi2_track`), drop every lattice node with
-        ``|phi2_node - phi2_track(phi1_node)| > max_track_dphi2`` (deg). The
-        lattice itself (spacing, phase, node widths) is unchanged; only the
-        far-off nodes are removed, so K shrinks and the offtrack density
-        falls to ~0 beyond about max_track_dphi2 + one node width.
-    exclude_locs : array (n, 2), optional
-        (phi1, phi2) positions of lattice nodes to drop (after the
-        max_track_dphi2 cut), for fits without a given off-track feature
-        (no-feature model comparisons). Every position must match a node.
-    clip_loc_window : bool
-        If True (default), each node's kinematic loc window
-        ``center_k +/- n_sigma * sigma_k`` (see `stream_track`) is clipped to
-        the coordinate's ``coord_bounds`` [lo, hi]: lo = max(center - n_sigma
-        sigma, lim[0]), hi = min(center + n_sigma sigma, lim[1]); the GP/tanh
-        window is recentred at (lo + hi)/2 with half width (hi - lo)/2, the
-        TruncatedNormal prior is truncated to [lo, hi]. Windows already inside
-        the bounds are left exactly as before (bit-identical). A window lying
-        wholly outside the bounds becomes a narrow window at the nearest
-        bound, half width min(n_sigma sigma, 5% of the bound range). Without
-        the clip, a node can sit outside [low, high] with a tiny scale, where
-        the offtrack TruncatedNormalGMMConditional's truncation normalizer
-        (with exact_truncation=False) inflates its density without bound.
-        False = old behaviour.
+        Drop every node with ``|phi2 - phi2_track(phi1)| > max_track_dphi2``
+        (deg). The lattice itself is unchanged.
+    clip_loc_window : bool, optional
+        If True (default), clip each node's kinematic window to the coordinate
+        bounds (see ``_clip_loc_window``): the GP/tanh window is recentred and
+        the TruncatedNormal prior truncated to the clipped range. Without this,
+        a node outside the bounds with a tiny scale can have an unbounded
+        density (the truncation normalizer of ``TruncatedNormalGMMConditional``
+        with ``exact_truncation=False``). False is the old behaviour.
+    exclude_locs : array_like of shape (n, 2), optional
+        (phi1, phi2) positions of nodes to drop after the ``max_track_dphi2``
+        cut, e.g. for a fit without a given off-track feature. Every position
+        must match a node.
 
-    NOTE on the model this implements: offtrack is a genuine joint 2D
-    IndependentGMM grid over (phi1, phi2) -- a K1 x K2 meshgrid of spatial
-    nodes -- restoring the original 2D grid's full multimodal-phi2
-    representational capacity (needed since offtrack stars are *not*
-    confined to a single phi2 track at fixed phi1). Unlike the original
-    pre-redesign version, though, pm1/pm2/radial_velocity are each their own
-    independent `TruncatedNormalGMMConditional` with fully free per-node
-    values, sharing the spatial grid's exact sampled weights/locs/scales
-    (via `FromDist(("phi1", "phi2"))`) to compute per-star responsibilities
-    over all K = K1*K2 nodes -- so two nodes at the same phi1 but different
-    phi2 each get their own independent kinematics, rather than being forced
-    to share identical pm1/pm2/rv (the original bug this redesign fixes).
-    '''
+    Returns
+    -------
+    offtrack_model : thalweg.ModelComponent
+        The component, named ``"offtrack"``.
+    offtrack_phi12_locs : jax.Array, shape (K, 2)
+        (phi1, phi2) of the nodes.
+    """
     stream_kinematics = stream_kinematics if stream_kinematics is not None else {}
 
     offtrack_phi1_dx, offtrack_phi2_dx = offtrack_dx
@@ -1292,11 +1353,13 @@ def make_offtrack_model_component(
         _kin_chol = _se_kernel_cholesky(offtrack_phi12_locs.T, _kin_ls, _kin_amp, gp_jitter)
 
     def _loc_vals_prior(coord_name, lim):
-        """Per-node stream-track window if `stream_track` has this coord;
-        else uninformative Uniform(*lim) by default, or -- if the caller
-        supplied a (mean, std) via `stream_kinematics` -- a TruncatedNormal
-        recentered on the stream's global value and truncated to
-        +/- n_sigma standard deviations."""
+        """Prior on the node locations of one kinematic coordinate.
+
+        The per-node stream-track window if ``stream_track`` has this coordinate;
+        otherwise a TruncatedNormal on the stream's global value, truncated to
+        +/- n_sigma std, if ``stream_kinematics`` gives one; otherwise
+        Uniform(*lim).
+        """
         if coord_name in stream_track:
             center, sigma = _node_track[coord_name]
             win_center, half_width = center, n_sigma * sigma
@@ -1327,9 +1390,12 @@ def make_offtrack_model_component(
         return dist.Uniform(low=lim[0], high=lim[1]).expand([K])
 
     def _scale_vals_prior(coord_name, lim):
-        """TruncatedNormal scale prior, per-node from `stream_track`, else
-        informed by the stream's global fitted dispersion (`stream_kinematics`),
-        else a generic prior sized to ~10% of the coordinate's bounds."""
+        """TruncatedNormal prior on the node widths of one kinematic coordinate.
+
+        Per node from ``stream_track``; otherwise informed by the stream's global
+        dispersion (``stream_kinematics``); otherwise a generic prior of about 10%
+        of the coordinate's bounds.
+        """
         if coord_name in stream_track:
             _, sigma = _node_track[coord_name]
             high = None if track_scale_max_factor is None else track_scale_max_factor * sigma

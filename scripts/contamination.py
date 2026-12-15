@@ -63,19 +63,37 @@ __all__ = [
 
 
 class WindowUniform(dist.Distribution):
-    """Uniform between lo(x) and hi(x), where the edges are tabulated on a grid
-    in x (phi1) and linearly interpolated (constant past the ends).
+    """Uniform density between phi1-dependent edges lo(x) and hi(x).
 
-    Conditional on x like the spline distributions in thalweg: `x`
-    is fixed at construction (the stars' phi1 values) and can be overridden in
-    `log_prob(value, x=...)` / `sample(..., x=...)` (used for grid plots).
+    The edges are tabulated on a grid in x (phi1) and linearly interpolated
+    (constant past the ends). Like the thalweg spline distributions, ``x`` is fixed
+    at construction (the stars' phi1) and can be overridden in
+    ``log_prob(value, x=...)`` and ``sample(..., x=...)``, e.g. for grid plots.
 
-    Measurement errors: `log_prob_convolved` ignores them on purpose. The
-    window is applied to the *observed* values, and the background is broad
-    compared with the window, so the observed contaminant density is uniform
-    inside the window and zero outside, whatever the errors. (Convolving a
-    uniform true density with the errors would put probability outside the
-    window, where no star can be, and under-normalize it inside.)
+    `log_prob_convolved` ignores measurement errors on purpose. The window is
+    applied to the *observed* values and the background is broad compared with
+    the window, so the observed contaminant density is uniform inside the window
+    and zero outside, whatever the errors. Convolving a uniform true density with
+    the errors would put probability outside the window, where no star can be,
+    and under-normalize it inside.
+
+    Parameters
+    ----------
+    x : array_like
+        Conditioning values (phi1) of the stars.
+    window_x : array_like
+        Sorted grid on which the edges are tabulated.
+    window_lo, window_hi : array_like
+        Lower and upper window edges at ``window_x``.
+    log_offset : float, optional
+        Constant added to the log density (see the module docstring, *Window
+        format*). Default 0.
+    outside_log_prob : float, optional
+        Log density returned outside the window. A large negative number rather
+        than ``-inf``, so a star just outside an edge (float round-off) cannot
+        make the mixture log-likelihood NaN. Default -1e4.
+    validate_args : bool, optional
+        Passed to `numpyro.distributions.Distribution`.
     """
 
     support = dist.constraints.real
@@ -103,6 +121,18 @@ class WindowUniform(dist.Distribution):
         super().__init__(batch_shape=self.x.shape, event_shape=(), validate_args=validate_args)
 
     def bounds(self, x: ArrayLike | None = None) -> tuple[jax.Array, jax.Array]:
+        """Window edges at ``x``.
+
+        Parameters
+        ----------
+        x : array_like, optional
+            Conditioning values; defaults to the stored ``x``.
+
+        Returns
+        -------
+        lo, hi : jax.Array
+            Interpolated lower and upper edges.
+        """
         x = self.x if x is None else jnp.asarray(x)
         lo = jnp.interp(x, self.window_x, self.window_lo)
         hi = jnp.interp(x, self.window_x, self.window_hi)
@@ -120,6 +150,22 @@ class WindowUniform(dist.Distribution):
         return x
 
     def log_prob(self, value: ArrayLike, x: ArrayLike | None = None) -> jax.Array:
+        """Log density: ``-log(hi - lo) + log_offset`` inside the window.
+
+        Parameters
+        ----------
+        value : array_like
+            Values of the coordinate.
+        x : array_like, optional
+            Conditioning values; defaults to the stored ``x``. A full-sample ``x``
+            passed for a ragged coordinate (whose values are a subset) is replaced
+            by the stored ``x``.
+
+        Returns
+        -------
+        jax.Array
+            Log density, ``outside_log_prob`` outside the window.
+        """
         value = jnp.asarray(value)
         lo, hi = self.bounds(self._x_for(value, x))
         width = jnp.maximum(hi - lo, 1e-12)
@@ -127,18 +173,64 @@ class WindowUniform(dist.Distribution):
         return jnp.where(inside, -jnp.log(width) + self.log_offset, self.outside_log_prob)
 
     def log_prob_convolved(self, value: ArrayLike, err: ArrayLike, x: ArrayLike | None = None) -> jax.Array:
-        """Same as `log_prob`; see the class docstring for why errors are ignored."""
+        """Return `log_prob`; the errors are ignored (see the class docstring).
+
+        Parameters
+        ----------
+        value : array_like
+            Observed values.
+        err : array_like
+            Measurement errors (unused).
+        x : array_like, optional
+            Conditioning values.
+
+        Returns
+        -------
+        jax.Array
+            Log density.
+        """
         del err
         return self.log_prob(value, x=x)
 
     def sample(self, key: jax.Array, sample_shape: Any = (), x: ArrayLike | None = None) -> jax.Array:
+        """Draw uniform samples inside the window.
+
+        Parameters
+        ----------
+        key : jax.Array
+            PRNG key.
+        sample_shape : tuple, optional
+            Leading sample shape.
+        x : array_like, optional
+            Conditioning values; defaults to the stored ``x``.
+
+        Returns
+        -------
+        jax.Array
+            Samples of shape ``sample_shape + x.shape``.
+        """
         lo, hi = self.bounds(x)
         u = jax.random.uniform(key, shape=tuple(sample_shape) + lo.shape)
         return lo + u * (hi - lo)
 
 
 def window_mask(phi1, value, window) -> np.ndarray:
-    """Boolean mask of values inside `window` (dict as in the module docstring)."""
+    """Boolean mask of the values inside a selection window.
+
+    Parameters
+    ----------
+    phi1 : array_like
+        phi1 of each star.
+    value : array_like
+        Coordinate values of each star.
+    window : dict
+        Window as described in the module docstring (keys ``x``, ``lo``, ``hi``).
+
+    Returns
+    -------
+    numpy.ndarray
+        True where ``lo(phi1) <= value <= hi(phi1)``; NaN values give False.
+    """
     phi1 = np.asarray(phi1, dtype=float)
     value = np.asarray(value, dtype=float)
     lo = np.interp(phi1, window["x"], window["lo"])
@@ -148,8 +240,11 @@ def window_mask(phi1, value, window) -> np.ndarray:
 
 
 def _coord_x(data, coord):
-    """phi1 values aligned with data[coord] (same convention as
-    initialize_stream._coord_x: ragged coordinates carry '<coord>_phi1')."""
+    """phi1 values aligned with ``data[coord]``.
+
+    Same convention as ``initialize_stream._coord_x``: ragged coordinates carry
+    their own ``"<coord>_phi1"`` array.
+    """
     name = coord if isinstance(coord, str) else "-".join(coord)
     return data.get(f"{name}_phi1", data["phi1"])
 
@@ -164,28 +259,46 @@ def make_contamination_component(
     cmd_log_probs: ArrayLike | None = None,
     name: str = "contamination",
 ):
-    """ModelComponent for the contamination in stream_data.
+    """Build the ModelComponent for the contamination in stream_data.
 
     Parameters
     ----------
-    data
+    data : dict
         The stream_data dict (ragged format, as for the stream component).
-    windows
-        {coord: window dict} for every coordinate in `coord_order` except phi1
-        and the CMD (see the module docstring).
-    coord_bounds
-        Only coord_bounds["phi1"] is used (the phi1 GMM knots and truncation).
-    coord_order
-        The stream component's `coord_distributions` keys, in order.
-        ComponentMixtureModel needs every component to have the same
+    windows : dict
+        ``{coord: window}`` for every coordinate in ``coord_order`` except phi1
+        and the CMD (window format in the module docstring).
+    coord_bounds : dict
+        Only ``coord_bounds["phi1"]`` is used (knot range and truncation of the
+        phi1 GMM).
+    coord_order : sequence
+        The stream component's ``coord_distributions`` keys, in order.
+        ``ComponentMixtureModel`` needs every component to have the same
         coordinates in the same order.
-    phi1_knot_spacing
+    phi1_knot_spacing : float
         Spacing of the phi1 GMM knots. Use the background's, so the knots match
         and the Stage 1 phi1 fit can be copied as the starting point.
-    cmd_coord, cmd_log_probs
-        The CMD coordinate key and the precomputed per-star log densities of the
-        background CMD flow on `data` (see `initialize_stream`, which does the
-        same for the background). Required if `cmd_coord` is in `coord_order`.
+    cmd_coord : str or tuple, optional
+        Key of the CMD coordinate.
+    cmd_log_probs : array_like, optional
+        Precomputed per-star log densities of the background CMD flow on
+        ``data`` (as the background component uses). Required if ``cmd_coord``
+        is in ``coord_order``.
+    name : str, optional
+        Component name. Default ``"contamination"``.
+
+    Returns
+    -------
+    thalweg.ModelComponent
+        phi1: `~thalweg.distributions.IndependentGMM` on edge-aligned knots;
+        other coordinates: `WindowUniform`; CMD: `cmd_flow_density.FrozenLogProb`.
+
+    Raises
+    ------
+    ValueError
+        If the stream has a CMD term and ``cmd_log_probs`` is not given.
+    KeyError
+        If a coordinate has no window.
     """
     from thalweg import ModelComponent
     from thalweg.distributions import IndependentGMM
@@ -241,12 +354,27 @@ def make_contamination_component(
 
 
 def contamination_init_params(contam_model, bkg_model=None, bkg_params=None, verbose=True):
-    """Starting values (nested dict) for the contamination phi1 GMM.
+    """Compute starting values for the contamination phi1 GMM.
 
-    If the Stage 1 background fit is given (`bkg_model`, `bkg_params`), its
-    phi1 density is the starting point: copied directly when the knots match,
-    otherwise evaluated at the contamination knots. Without it, the weights are
-    uniform.
+    If the Stage 1 background fit is given, its phi1 density is the starting
+    point: copied directly when the knots match, otherwise evaluated at the
+    contamination knots. Without it, the weights are uniform.
+
+    Parameters
+    ----------
+    contam_model : thalweg.ModelComponent
+        The component from `make_contamination_component`.
+    bkg_model : thalweg.ModelComponent, optional
+        Stage 1 background component.
+    bkg_params : dict, optional
+        Nested Stage 1 background parameters.
+    verbose : bool, optional
+        Print which start was used. Default True.
+
+    Returns
+    -------
+    dict
+        Nested ``{"phi1": {"mixing_distribution": ..., "scales": ...}}``.
     """
     p1 = contam_model.coord_parameters["phi1"]
     knots = np.asarray(p1["locs"]).ravel()

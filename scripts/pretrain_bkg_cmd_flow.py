@@ -1,30 +1,29 @@
-"""
-Pretrain a phi1-conditioned normalizing flow for the background color-magnitude
-(CMD) density, for use as a ``thalweg.distributions.FlowDensity`` term
-in the background ``ModelComponent`` built by ``initialize_stream.make_bkg_model_component``.
+"""Pretrain a phi1-conditioned normalizing flow for the background CMD density.
 
-This mirrors how a background CMD flow is used in the PyTorch/zuko-based
-``stream_mapper`` models: the flow is trained once, ahead of time, by maximum
-likelihood on off-stream ("background") data, then loaded as a frozen density
-and *not* updated during the main SVI/MCMC fit of the rest of the mixture model.
+The flow is used as a ``thalweg.distributions.FlowDensity`` term (through
+``cmd_flow_density.CalibratedFlowDensity``) in the background component of
+``initialize_stream.make_bkg_model_component``. As in the zuko-based
+``stream_mapper`` models, it is trained once, ahead of time, by maximum
+likelihood on off-stream (background) stars, then loaded as a frozen density
+that the SVI fit does not update.
 
-Usage
------
-The background training sample is selected by each stream's own pipeline (for AAU:
-``aau_select``, the ``bkg_data`` table of the full data set). The pipeline notebook
-(``aau/<run>/notebooks/3-pretrain_bkg_cmd_flow.ipynb``) then calls
+Examples
+--------
+Each stream pipeline selects the training sample (for AAU, the ``bkg_data``
+table of the full data set). Notebook 3 then runs::
 
     target, condition, norm_stats = prepare_training_arrays(bkg_tbl, ("g_0", "r_0"))
     flow = build_flow(key, **flow_kwargs)
     flow, losses = train_flow(key, flow, target, condition, **train_kwargs)
     save_flow(prefix, flow, norm_stats, flow_kwargs, ("g_0", "r_0"))
 
-which writes ``<prefix>.eqx`` (flow weights) and ``<prefix>_meta.json`` (architecture
-hyperparameters + normalization stats needed to reload the flow with ``load_flow``).
+which writes ``<prefix>.eqx`` (the weights) and ``<prefix>_meta.json`` (the
+architecture and normalization statistics `load_flow` needs).
 
-(The command-line mode and ``create_background_table``, which selected a GD-1 background
-sample with the CATS pawprint and ``rough_pm_poly``, were removed in stream-models so the
-code does not depend on ``cats``.)
+The command-line mode and ``create_background_table`` (a GD-1 background
+selected with the CATS pawprint) were removed, so the code does not depend on
+``cats``. Importing this module enables JAX 64-bit mode, to match the rest of
+the pipeline.
 """
 
 from __future__ import annotations
@@ -66,19 +65,20 @@ def load_background_table(
     pickle_path: str | Path,
     key: str = "bkg_data",
 ) -> Table:
-    """
-    Call when the bkg table has already been created (usually by ``run_CATS``).
-
-    The pickle is expected to be a ``dict`` with a ``bkg_data`` (or ``key``) 
-    entry holding an astropy ``Table``
+    """Load a background table from a pickle.
 
     Parameters
     ----------
-    pickle_path
-        Path to a pickle file containing a dict with a ``bkg_data`` table
-    key
-        Dict key holding the background table, in case a different pickle
-        layout is used. Defaults to ``"bkg_data"``.
+    pickle_path : str or path-like
+        Pickle holding a dict with the table under ``key`` (or the table
+        itself).
+    key : str, optional
+        Dict key of the table. Default ``"bkg_data"``.
+
+    Returns
+    -------
+    astropy.table.Table
+        The background table.
     """
     with open(pickle_path, "rb") as f:
         print(f"Loading background table from {pickle_path}...")
@@ -94,28 +94,33 @@ def clean_bkg_data(
     maxmag: float = None, 
     max_n: int = None, 
     seed: int = 42) -> Table:
-    """
-    Clean the background data by removing any rows with missing values.
+    """Keep rows with valid magnitudes, optionally subsampled.
 
     Parameters
     ----------
-    bkg_tbl : Table
-        Background table to clean
-    mag_param_names : tuple[str, str]
-        Names of the magnitude parameters to use for the normalizing flow.
+    bkg_tbl : astropy.table.Table
+        Background table.
+    mag_param_names : tuple of str
+        The two magnitude columns.
     maxmag : float
-        Maximum magnitude value to consider.
-    max_n : int
-        Maximum number of background points to use for training. If None, all points are used.
-    seed : int
-        Random seed for sampling the background points.
+        Rows with either magnitude at or above this (or not positive) are
+        removed.
+    max_n : int, optional
+        If set, keep a random subset of at most this many rows (in table
+        order).
+    seed : int, optional
+        Seed of the subsample. Default 42.
 
     Returns
     -------
-    Table
-        Cleaned background table.
+    astropy.table.Table
+        The cleaned table.
+
+    Raises
+    ------
+    ValueError
+        If a magnitude column is missing.
     """
-    
     mag1 = mag_param_names[0]
     mag2 = mag_param_names[1]
 
@@ -142,33 +147,36 @@ def prepare_training_arrays(
     ranges: dict[str, tuple[float, float]] | None = None,
     range_sigma: float = 3.0,
 ) -> tuple[jax.Array, jax.Array, dict[str, dict[str, float]]]:
-    """
-    Extract and standardize the (color, magnitude) target array and the phi1
-    conditioning array from a background table.
+    """Standardized training arrays for the flow.
+
+    Parameters
+    ----------
+    bkg_tbl : astropy.table.Table
+        Background table with the magnitude columns and ``phi1``.
+    mag_param_names : tuple of str
+        The two magnitude columns (the event dimensions, in order).
+    ranges : dict, optional
+        ``{column: (lo, hi)}``. By default each column is standardized by its
+        own mean and std. For a column in ``ranges`` the "mean" is the midpoint
+        and the "std" the half width / ``range_sigma``, so [lo, hi] maps to
+        [-range_sigma, +range_sigma]. Use it for skewed columns (e.g.
+        magnitudes dominated by faint stars): the spline transformer only acts
+        inside +/- ``rqs_interval`` (see `build_flow`), and with mean/std
+        scaling the bright end can fall outside it, where the flow is the
+        identity. Keep ``range_sigma`` below ``rqs_interval``.
+    range_sigma : float, optional
+        See ``ranges``. Default 3.
 
     Returns
     -------
-    target
-        Array of shape ``(N, 2)`` with standardized ``(mag, mag)``.
-    condition
-        Array of shape ``(N, 1)`` with standardized ``phi1``.
-    norm_stats
-        Dictionary of ``{column_name: {"mean": ..., "std": ...}}`` used to
-        standardize each column, needed to undo the standardization when
-        sampling from / evaluating the trained flow on raw data later.
-
-    ranges, range_sigma (optional)
-        By default every column is standardized by its own mean and std. For
-        a column named in ``ranges`` as ``(lo, hi)``, the "mean" is instead the
-        midpoint of the range and the "std" its half width / ``range_sigma``,
-        so that [lo, hi] maps to [-range_sigma, +range_sigma]. Use this when
-        the data are skewed (e.g. magnitudes dominated by faint stars): the
-        spline transformer only acts inside +/- ``rqs_interval`` (see
-        ``build_flow``), and with mean/std scaling the bright end can fall
-        outside it, where the flow is the identity and cannot model the
-        density. Keep ``range_sigma`` below ``rqs_interval``.
+    target : jax.Array, shape (N, 2)
+        Standardized magnitudes.
+    condition : jax.Array, shape (N, 1)
+        Standardized phi1.
+    norm_stats : dict
+        ``{column: {"mean": float, "std": float}}``, needed to evaluate or
+        sample the flow on raw data.
     """
-
     columns = {**{c: bkg_tbl[c] for c in mag_param_names}, **{c: bkg_tbl[c] for c in COND_COLUMNS}}
 
     norm_stats = {}
@@ -200,20 +208,38 @@ def build_flow(
     rqs_knots: int = 8,
     rqs_interval: float = 5.0,
 ):
-    """
-    Construct an (untrained) conditional masked-autoregressive flow.
+    """Construct an untrained conditional masked-autoregressive flow.
 
-    Uses a rational-quadratic-spline (neural spline flow) transformer rather
-    than flowjax's default affine transformer. The default affine transformer
-    has an unconstrained (only lower-bounded) scale, and empirically produced
-    wildly exploding samples (e.g. |value| ~ 1e6-1e7 in standardized units)
-    for this data, likely from under-trained regions of conditioning space
-    driving the exponentiated scale to extreme values. The spline transformer
-    is identity outside of ``[-rqs_interval, rqs_interval]``, which keeps
-    samples/log_probs numerically stable, and is standard practice for
-    conditional density estimation with normalizing flows. Since inputs are
-    standardized to zero mean/unit variance (see ``prepare_training_arrays``),
-    an interval of a few sigma comfortably covers the bulk of the data.
+    The transformer is a rational-quadratic spline (neural spline flow) rather
+    than flowjax's default affine transformer, whose unbounded scale gave
+    exploding samples (|value| ~ 1e6 in standardized units) for this data. The
+    spline is the identity outside ``[-rqs_interval, rqs_interval]``, which keeps
+    samples and log-probabilities stable; inputs are standardized, so a few sigma
+    covers the data.
+
+    Parameters
+    ----------
+    key : jax.Array
+        PRNG key for the initial weights.
+    cond_dim : int, optional
+        Number of conditioning variables. Default 1 (phi1).
+    event_dim : int, optional
+        Number of event dimensions. Default 2.
+    flow_layers : int, optional
+        Number of flow layers. Default 8.
+    nn_width : int, optional
+        Width of the conditioner networks. Default 50.
+    nn_depth : int, optional
+        Depth of the conditioner networks. Default 1.
+    rqs_knots : int, optional
+        Spline knots. Default 8.
+    rqs_interval : float, optional
+        Half width of the spline interval, in standardized units. Default 5.
+
+    Returns
+    -------
+    flowjax.distributions.Transformed
+        The flow, with a standard-normal base.
     """
     transformer = RationalQuadraticSpline(knots=rqs_knots, interval=rqs_interval)
     return masked_autoregressive_flow(
@@ -240,7 +266,39 @@ def train_flow(
     val_prop: float = 0.1,
     show_progress: bool = True,
 ):
-    """Fit the flow by maximum likelihood to (target, condition) pairs."""
+    """Fit the flow by maximum likelihood to (target, condition) pairs.
+
+    A wrapper around `flowjax.train.fit_to_data` with early stopping on a
+    validation split.
+
+    Parameters
+    ----------
+    key : jax.Array
+        PRNG key.
+    flow : flowjax distribution
+        Flow from `build_flow`.
+    target, condition : jax.Array
+        Arrays from `prepare_training_arrays`.
+    learning_rate : float, optional
+        Adam learning rate. Default 5e-4.
+    max_epochs : int, optional
+        Default 200.
+    max_patience : int, optional
+        Epochs without validation improvement before stopping. Default 10.
+    batch_size : int, optional
+        Default 256.
+    val_prop : float, optional
+        Validation fraction. Default 0.1.
+    show_progress : bool, optional
+        Show a progress bar. Default True.
+
+    Returns
+    -------
+    flow : flowjax distribution
+        The trained flow (best validation loss).
+    losses : dict
+        Training and validation loss per epoch.
+    """
     trained_flow, losses = fit_to_data(
         key,
         flow,
@@ -262,7 +320,21 @@ def save_flow(
     flow_kwargs: dict,
     mag_param_names: tuple[str, str],
 ) -> None:
-    """Save flow weights (``.eqx``) plus a metadata sidecar (``_meta.json``)."""
+    """Save the flow weights and a metadata sidecar.
+
+    Parameters
+    ----------
+    out_prefix : str or path-like
+        Writes ``<out_prefix>.eqx`` and ``<out_prefix>_meta.json``.
+    flow : flowjax distribution
+        Trained flow.
+    norm_stats : dict
+        Standardization statistics from `prepare_training_arrays`.
+    flow_kwargs : dict
+        Keyword arguments of `build_flow` used for this flow.
+    mag_param_names : tuple of str
+        The event columns.
+    """
     out_prefix = Path(out_prefix)
     eqx.tree_serialise_leaves(out_prefix.with_suffix(".eqx"), flow)
     meta = {
@@ -276,7 +348,22 @@ def save_flow(
 
 
 def load_flow(out_prefix: str | Path, key: jax.Array):
-    """Reconstruct a trained flow + its normalization stats from disk."""
+    """Rebuild a trained flow and its normalization statistics from disk.
+
+    Parameters
+    ----------
+    out_prefix : str or path-like
+        Prefix given to `save_flow`.
+    key : jax.Array
+        PRNG key for the skeleton flow (its weights are replaced).
+
+    Returns
+    -------
+    flow : flowjax distribution
+        The trained flow.
+    norm_stats : dict
+        Its standardization statistics.
+    """
     out_prefix = Path(out_prefix)
     with open(f"{out_prefix}_meta.json") as f:
         meta = json.load(f)
@@ -296,9 +383,30 @@ def make_diagnostic_plot(
     losses: dict,
     key: jax.Array,
 ) -> None:
-    """Save a quick side-by-side comparison of real vs. flow-sampled CMD data,
-    plus the training/validation loss curves, for a visual convergence check."""
+    """Save a comparison of real and flow-sampled CMD data.
 
+    The flow is sampled at the same (standardized) phi1 as the data, so the panels
+    compare directly. Top row: magnitude against magnitude for the data, the flow
+    samples and their difference. Bottom row: the same as CMDs, with the
+    fractional difference. (The loss-curve panel is currently commented out.)
+
+    Parameters
+    ----------
+    out_path : str or path-like
+        Output image.
+    flow : flowjax distribution
+        Trained flow.
+    mag_param_names : tuple of str
+        The event columns.
+    target, condition : jax.Array
+        Standardized training arrays.
+    norm_stats : dict
+        Standardization statistics.
+    losses : dict
+        Losses returned by `train_flow` (currently not drawn).
+    key : jax.Array
+        PRNG key for the samples.
+    """
     n_draw = target.shape[0]
     # Sample the flow at the same conditioning (phi1) values as the real data,
     # so the two panels are directly comparable.
