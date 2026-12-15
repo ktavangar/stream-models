@@ -1,24 +1,27 @@
-"""Off-track vs stream kinematics at the off-track features, in the style of the
-Tavangar & Price-Whelan (2025) figure (paper_figures/offtrack_pm_offsets.png):
-for each feature, posterior histograms of the stream track (mu_phi1, mu_phi2,
-v_r) at the feature's phi1 and of the off-track component's weight-averaged
-node kinematics inside the feature.
+"""Off-track against stream kinematics at the off-track features (command-line script).
+
+In the style of the Tavangar & Price-Whelan (2025) figure: for each feature,
+posterior histograms of the stream track (mu_phi1, mu_phi2, v_r) at the
+feature's phi1 and of the off-track component's weight-averaged node
+kinematics inside the feature::
 
     <STREAM>_WORK_DIR=... python offtrack_velocity_figure.py <stream> [gaia20p5|full] [--n 500]
         [--feature lo,hi[,phi2lo,phi2hi]] ...
 
-stream: aau, jhelum, phoenix, pal5 or jet (imports <prefix>_config / _results).
-Features: given with --feature (phi1 range, optional phi2 range), else found
-automatically as the (up to) --max-features phi1 windows with the most expected
-off-track stars (posterior-mean node weights in 1-deg bins, smoothed, peaks with
-at least --min-stars stars; window = peak +/- --half-width deg, all phi2).
+``stream`` is aau, jhelum, phoenix, pal5 or jet (the script imports
+``<prefix>_config`` and ``<prefix>_results``). Features are given with
+``--feature`` (phi1 range, optional phi2 range), or else found automatically:
+the (up to) ``--max-features`` phi1 windows with the most expected off-track
+stars (posterior-mean node weights in 1 deg bins, smoothed, peaks with at least
+``--min-stars`` stars; window = peak +/- ``--half-width`` deg, all phi2).
 
 Off-track node kinematics are the model's physical values: with
-kinematics_gp the sampled loc_vals are the whitened GP z, mapped through the
-component's own transform (center + half_width tanh(L z)); with the GP weight
-prior the node weights are softmax(mean + L z). Each posterior draw gives one
-weighted mean per feature. The stream track is evaluated with the same draws
-(svi_analysis.kinematic_tracks) at the feature's weight-averaged phi1.
+``kinematics_gp`` the sampled ``loc_vals`` are the whitened GP ``z``, mapped
+through the component's own transform (``center + half_width tanh(L z)``); with
+the GP weight prior the node weights are ``softmax(mean + L z)``. Each
+posterior draw gives one weighted mean per feature. The stream track is
+evaluated with the same draws (``svi_analysis.kinematic_tracks``) at the
+feature's weight-averaged phi1.
 """
 import argparse
 import importlib
@@ -36,13 +39,43 @@ SHORT = {"pm1": r"$\mu_{\phi_1}$", "pm2": r"$\mu_{\phi_2}$", "radial_velocity": 
 
 
 def physical(spec, value):
-    """Apply a (transform, prior) parameter spec to a sampled value (else return it)."""
+    """Apply a ``(transform, prior)`` parameter spec to a sampled value.
+
+    Parameters
+    ----------
+    spec : object
+        A coordinate parameter spec; only ``(callable, prior)`` tuples are
+        transformed.
+    value : array_like
+        Sampled value.
+
+    Returns
+    -------
+    object
+        ``spec[0](value)`` for a transform spec, else ``value``.
+    """
     if isinstance(spec, tuple) and callable(spec[0]):
         return spec[0](value)
     return value
 
 
 def node_weights(spec, value):
+    """Off-track node weights from a sampled mixing-distribution value.
+
+    Parameters
+    ----------
+    spec : object
+        The ``mixing_distribution`` spec of the off-track ``("phi1", "phi2")``
+        term: a ``(transform, prior)`` tuple for the softmax and GP priors,
+        otherwise the value is taken as unnormalized weights.
+    value : array_like
+        Sampled value.
+
+    Returns
+    -------
+    numpy.ndarray
+        Normalized node weights.
+    """
     import jax
     import jax.numpy as jnp
     if isinstance(spec, tuple) and callable(spec[0]):
@@ -55,6 +88,7 @@ def node_weights(spec, value):
 
 
 def main():
+    """Parse the command line, sample the run's posterior and write the figure."""
     ap = argparse.ArgumentParser()
     ap.add_argument("stream")
     ap.add_argument("dataset", nargs="?", default="gaia20p5")

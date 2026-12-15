@@ -1,22 +1,22 @@
-"""Selection function of a Gaia-PM sample (stream_data), measured against the deeper
-photometric survey as the complete reference sample (Kiyan, 2026-12-06).
+"""Selection function of a Gaia-PM sample, measured against the photometric survey.
 
 stream_data needs a Gaia proper motion, so its faint edge is Gaia's. Taking the
-photometric survey (DES / DELVE / DR10 / PS1) as complete over that magnitude
-range, the selection function is the fraction of survey stars that have a Gaia
-PM, as a function of the survey's dereddened g:
+deeper photometric survey (DES / DELVE / DR10 / PS1) as complete over that
+magnitude range, the selection function is the fraction of survey stars that
+have a Gaia PM, as a function of the survey's dereddened g (Kiyan, 2026-12-06)::
 
-    S(g, phi1) = N(has Gaia PM | g, phi1) / N(all | g, phi1),
+    S(g, phi1) = N(has Gaia PM | g, phi1) / N(all | g, phi1)
 
-measured on the stars inside the stream's region and hard CMD cut (so they have
-stream-like colours, which fixes the g - G relation), in phi1 bins. No logistic
-shape or G-band limit is assumed. It replaces the old percentile proxy (a 0.15
-mag logistic at the 98th percentile of stream_data's g), which put the limit
-~0.1 mag too deep and missed the gradual fall-off of Gaia's completeness.
+It is measured in phi1 bins, on the stars inside the stream's region and hard
+CMD cut (so they have stream-like colours, which fixes the g - G relation). No
+logistic shape or G-band limit is assumed. It replaces the old percentile proxy
+(a 0.15 mag logistic at the 98th percentile of stream_data's g), which put the
+limit ~0.1 mag too deep and missed the gradual fall-off of Gaia's completeness.
 
-TabulatedSelectionFunction has the interface IsochroneCMD and the contamination
-CMD term use (phi1_nodes, phi2_nodes, log_S(mag, phi1, phi2)); S does not
-depend on phi2 (phi2_nodes only set the Z quadrature grid).
+`TabulatedSelectionFunction` has the interface that ``IsochroneCMD`` and the
+contamination CMD term use (``phi1_nodes``, ``phi2_nodes``,
+``log_S(mag, phi1, phi2)``). S does not depend on phi2; ``phi2_nodes`` only set
+the quadrature grid of the normalization.
 """
 from __future__ import annotations
 
@@ -25,8 +25,28 @@ import numpy as np
 
 
 class TabulatedSelectionFunction:
-    """S(mag, phi1) tabulated on `mag_grid` at `phi1_nodes` (one row each), linear
-    in phi1 between rows and flat outside; phi2-independent."""
+    """Selection function S(mag, phi1) tabulated on a magnitude grid at phi1 nodes.
+
+    One row per phi1 node, linear in magnitude along each row, linear in phi1
+    between rows and flat outside the node range. Independent of phi2.
+
+    Parameters
+    ----------
+    phi1_nodes : array_like
+        Sorted phi1 positions of the rows.
+    phi2_nodes : array_like
+        phi2 positions used only for the normalization quadrature.
+    mag_grid : array_like
+        Magnitude grid of each row.
+    table : array_like
+        S values, shape ``(len(phi1_nodes), len(mag_grid))``; clipped to
+        ``[floor, 1]``.
+    floor : float, optional
+        Smallest S, so ``log_S`` stays finite. Default 1e-6.
+    info : dict, optional
+        Diagnostics stored with the table (see
+        `gaia_completeness_selection_function`).
+    """
 
     def __init__(self, phi1_nodes, phi2_nodes, mag_grid, table, floor=1e-6, info=None):
         self.phi1_nodes = jnp.asarray(phi1_nodes, dtype=float)
@@ -36,6 +56,22 @@ class TabulatedSelectionFunction:
         self.info = {} if info is None else info
 
     def log_S(self, mag, phi1, phi2=None):
+        """Log of the selection function.
+
+        Parameters
+        ----------
+        mag : array_like
+            Magnitudes.
+        phi1 : array_like
+            phi1 values, broadcast against ``mag``.
+        phi2 : array_like, optional
+            Ignored (S is independent of phi2).
+
+        Returns
+        -------
+        jax.Array
+            ``log S(mag, phi1)`` with the broadcast shape.
+        """
         mag = jnp.asarray(mag, dtype=float)
         phi1 = jnp.asarray(phi1, dtype=float)
         shape = jnp.broadcast_shapes(mag.shape, phi1.shape)
@@ -77,10 +113,46 @@ def _completeness_row(g, hp, gb, smooth, min_stars, bright_complete):
 def gaia_completeness_selection_function(mag, has_pm, phi1, phi1_lim, phi2_lim, phi1_bin=6.0, dmag=0.1,
                                          mag_range=(14.0, 24.5), smooth=1, min_stars=50, min_row_stars=2000,
                                          bright_complete=18.5, verbose=True):
-    """TabulatedSelectionFunction S(g, phi1) = fraction of reference (survey) stars
-    with a Gaia PM. mag, has_pm, phi1: the reference sample (survey stars inside the
-    region and the hard CMD cut, before any PM cut). phi1 bins with fewer than
-    `min_row_stars` reference stars use the curve of the whole sample."""
+    """Measure S(g, phi1), the fraction of reference (survey) stars with a Gaia PM.
+
+    Parameters
+    ----------
+    mag : array_like
+        Dereddened survey magnitude of the reference stars: survey stars inside
+        the region and the hard CMD cut, before any PM cut.
+    has_pm : array_like of bool
+        Whether each reference star has a Gaia proper motion.
+    phi1 : array_like
+        phi1 of each reference star.
+    phi1_lim, phi2_lim : tuple of float
+        Region limits.
+    phi1_bin : float, optional
+        Width of the phi1 bins (one table row each). Default 6 deg.
+    dmag : float, optional
+        Magnitude bin width. Default 0.1.
+    mag_range : tuple of float, optional
+        Magnitude range of the table. Default (14, 24.5).
+    smooth : int, optional
+        Half width (in bins) of a boxcar applied to both histograms. Default 1.
+    min_stars : int, optional
+        Magnitude bins with fewer reference stars are interpolated over.
+        Default 50.
+    min_row_stars : int, optional
+        phi1 bins with fewer reference stars use the curve of the whole sample.
+        Default 2000.
+    bright_complete : float, optional
+        Brighter than this, S is set to the median over the next magnitude
+        (the few bright survey stars are dominated by saturated or blended
+        photometry). Default 18.5.
+    verbose : bool, optional
+        Print a summary. Default True.
+
+    Returns
+    -------
+    TabulatedSelectionFunction
+        With ``info`` holding the phi1 edges, star counts, the magnitude where
+        S = 0.5 in each row (``g50``), the number of fallback rows and the table.
+    """
     mag = np.asarray(mag, float)
     has_pm = np.asarray(has_pm, bool)
     phi1 = np.asarray(phi1, float)
@@ -113,7 +185,27 @@ def gaia_completeness_selection_function(mag, has_pm, phi1, phi1_lim, phi2_lim, 
 
 
 def plot_completeness(sf, mag=None, has_pm=None, phi1=None, proxy=None, ax=None, xlim=None):
-    """Data (points, if the reference sample is given) and the tabulated rows (lines)."""
+    """Plot the measured completeness and the tabulated rows.
+
+    Parameters
+    ----------
+    sf : TabulatedSelectionFunction
+        Output of `gaia_completeness_selection_function`.
+    mag, has_pm, phi1 : array_like, optional
+        Reference sample; if given, the binned data are shown as points.
+    proxy : object, optional
+        Another selection function with ``log_S`` (e.g. the old percentile
+        proxy), drawn dashed for comparison.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on; a new figure is made if None.
+    xlim : tuple of float, optional
+        Magnitude range shown; default around the median ``g50``.
+
+    Returns
+    -------
+    matplotlib.axes.Axes
+        The axes.
+    """
     import matplotlib.pyplot as plt
     if ax is None:
         _, ax = plt.subplots(figsize=(7, 4.5), constrained_layout=True)

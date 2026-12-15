@@ -1,45 +1,33 @@
-"""
-Diagnostic plots for the stream's fitted color-magnitude (CMD) term -- the
-fixed single-stellar-population (SSP) ``IsochroneCMD`` distribution added to
-``initialize_stream.make_stream_model_component`` (see that module's
-``CMD_COORD = ("bp_rp", "phot_g_mean_mag")`` and the ``thalweg``
-``IsochroneCMD`` distribution), following the stream CMD modeling approach of
+"""Membership probabilities and diagnostics for the stream's CMD term.
+
+The stream CMD term is the fixed single-population ``IsochroneCMD``
+distribution of ``initialize_stream.make_stream_model_component`` (coordinate
+``initialize_stream.CMD_COORD``), following the stream CMD modelling of
 Starkman et al. 2025.
 
 Two entry points:
 
-- ``compute_membership_probs(mixture_model, data, data_err, params)``: a thin
-  wrapper around ``run_full_gd1_model.make_lp_dict`` that turns its per-
-  component total log-posteriors into proper (softmax-normalized) per-star
-  mixture membership probabilities. ``make_lp_dict`` already handles the new
-  ``IsochroneCMD`` term for free, via its generic
-  ``dist_.log_prob(value=_data, x=phi1)`` fallback branch -- no changes to
-  that function were needed.
+- `compute_membership_probs`: per-star membership probabilities
+  ``p(component | data)`` for every component of a fitted
+  ``ComponentMixtureModel``. It scores each star with the same error
+  convolution as the fit (``log_prob_convolved``), so fit and membership
+  treat errors identically.
+- `plot_stream_cmd_fit`: a three-panel figure:
 
-- ``plot_stream_cmd_fit(...)``: a 3-panel figure --
-    1. CMD scatter of the input data (optionally colored by stream
-       membership probability), with the fitted isochrone ridge line
-       overlaid at several representative phi1 values, so you can see the
-       phi1-dependent distance-modulus gradient along the stream.
-    2. The fitted apparent distance-modulus track vs. phi1 (fixed
-       Valluri et al. 2024 polynomial + fit ``dm_offset``), compared to the
-       raw (un-offset) literature track, to visualize the small calibration
-       offset the joint fit converged to.
-    3. Likely-member data (``membership_probs > 0.5``, or all data if no
-       membership probabilities are given) vs. ``IsochroneCMD`` posterior
-       samples drawn at the same phi1 values -- the same "model samples vs.
-       data" sanity check already used for the background CMD term
-       elsewhere in the pipeline notebook, applied here to the stream's
-       fixed-track term.
+  1. the CMD of the data (optionally coloured by stream membership) with the
+     fitted isochrone ridge line at several phi1;
+  2. the fitted apparent distance-modulus track against phi1, with the fixed
+     literature track;
+  3. likely members against ``IsochroneCMD`` samples drawn at the same phi1.
 
-Usage
------
-Stage 2 (standalone stream fit, no membership probabilities available yet)::
+Examples
+--------
+Stage 2 (stream-only fit, no membership probabilities yet)::
 
     from plot_stream_cmd import plot_stream_cmd_fit
     fig, axes = plot_stream_cmd_fit(stream_model, stream_params, stream_data)
 
-Stage 3/4 (joint mixture fit -- color CMD points by fitted stream membership)::
+Stages 3 and 4 (colour the CMD by fitted stream membership)::
 
     from plot_stream_cmd import compute_membership_probs, plot_stream_cmd_fit
     membership = compute_membership_probs(mm, run_data, run_data_err, full_params)
@@ -67,32 +55,33 @@ __all__ = ["compute_membership_probs", "plot_stream_cmd_fit"]
 
 
 def _make_lp_dict(model, data, data_err, params):
-    """
-    Per-component, per-star total log-posterior (sum of each coordinate's
-    ``log_prob`` plus ``log(mixing_prob)``).
+    """Per-component, per-star total log-posterior.
 
-    This is a verbatim copy of ``run_full_gd1_model.make_lp_dict`` -- copied
-    rather than imported so that this plotting module doesn't pull in that
-    script's module-level ``cats`` import (which isn't available in every
-    environment, e.g. this sandbox, and is unrelated to what this function
-    actually needs). Keep in sync with the original if it changes.
+    The sum over coordinates of each term's log density plus
+    ``log(mixture-probs)``. Started as a copy of ``run_full_gd1_model.make_lp_dict``
+    (copied to avoid that script's ``cats`` import).
 
-    Its final ``else`` branch (``dist_.log_prob(value=_data,
-    x=jnp.asarray(data['phi1']))``) already handles the new ``IsochroneCMD``
-    stream CMD term correctly for free, since ``IsochroneCMD.log_prob``
-    follows the same ``(value, x=...)`` calling convention as the other
-    phi1-conditioned distributions here.
+    Coordinates with a per-star error in ``data_err`` are scored with the
+    distribution's ``log_prob_convolved``, the same error convolution the fit
+    uses; coordinates without errors use ``log_prob``. pm1, pm2 and
+    radial_velocity are ragged: each is evaluated on its own stars (with their own
+    phi1, or (phi1, phi2) for the off-track ``TruncatedNormalGMMConditional``
+    terms) and scattered back to the full sample with
+    ``initialize_stream._scatter_ragged_lp``, so a missing measurement adds 0.
 
-    pm1/pm2/radial_velocity are ragged (not every star has every
-    measurement, see ``svi_helpers.table_to_arrays``), so each is evaluated
-    against its own valid-star phi1 (and, for the offtrack component's
-    ``TruncatedNormalGMMConditional`` terms, joint (phi1, phi2)) subsample
-    via ``init_stream._coord_x``/``_coord_x2``, then scattered back into a
-    full-length (``len(data["phi1"])``-shaped) array via
-    ``init_stream._scatter_ragged_lp`` before being stacked alongside the
-    full-length coordinates -- missing measurements simply contribute 0 to
-    that star's total log-posterior for this component, rather than being
-    compared against a value they don't have.
+    Parameters
+    ----------
+    model : thalweg.ComponentMixtureModel
+        The mixture.
+    data, data_err : dict
+        Ragged data and errors.
+    params : dict
+        Nested (expanded) parameters of the mixture.
+
+    Returns
+    -------
+    dict
+        ``{component name: jax.Array of shape (N,)}``.
     """
     lp_dict = {}
 
@@ -245,35 +234,27 @@ def _make_lp_dict(model, data, data_err, params):
 
 
 def compute_membership_probs(mixture_model, data, data_err, params):
-    """
-    Per-star mixture membership probabilities for every component in
-    ``mixture_model``, i.e. the actual "outcome" of a Stage 3/4
-    ``ComponentMixtureModel`` fit (this is a ``thalweg`` pipeline,
-    after all).
+    """Per-star membership probabilities for every component of a mixture.
 
-    Built on ``_make_lp_dict`` (see above), which computes, for each
-    component, the total log-posterior (sum of each coordinate's
-    ``log_prob`` plus ``log(mixing_prob)``) for every star. Softmax-
-    normalizing those log-posteriors across components gives the standard
-    finite-mixture responsibility, i.e. ``p(component | data)``.
+    The per-component log-posteriors of `_make_lp_dict`, softmax-normalized over
+    components: the standard mixture responsibility ``p(component | data)``.
 
     Parameters
     ----------
-    mixture_model : ComponentMixtureModel
+    mixture_model : thalweg.ComponentMixtureModel
+        The fitted mixture (Stage 3 or 4).
     data, data_err : dict
-        Same ``data``/``err`` dicts the model was fit with (or any other
-        aligned dataset you want membership probabilities for).
+        Ragged data and errors, as used in the fit (or any other aligned data
+        set).
     params : dict
-        The *expanded* fitted parameters for ``mixture_model``, e.g. from
-        ``run_full_gd1_model.get_svi_params(model=mixture_model, ...)``.
+        Nested (expanded) fitted parameters, e.g. from
+        ``svi_helpers.get_svi_params``.
 
     Returns
     -------
     dict
-        Maps each component name (e.g. "background", "stream", "offtrack")
-        to an array of per-star membership probabilities, shape
-        ``(len(data["phi1"]),)``. The arrays sum to 1 across components for
-        each star.
+        ``{component name: array of shape (len(data["phi1"]),)}``; the values
+        sum to 1 over components for each star.
     """
     lp_dict = _make_lp_dict(mixture_model, data, data_err, params)
     names = mixture_model.component_names
@@ -296,45 +277,47 @@ def plot_stream_cmd_fit(
     track_cmap="plasma",
     figsize=(15, 4.2),
 ):
-    """
-    3-panel diagnostic for the stream's fitted ``IsochroneCMD`` term.
+    """Three-panel diagnostic of the stream's fitted ``IsochroneCMD`` term.
 
     Parameters
     ----------
-    stream_model : ModelComponent
-        The stream component *with* a CMD term, i.e. built with
-        ``stream_isochrone=...`` (see
-        ``initialize_stream.make_stream_model_component``). Works whether
-        this is the standalone Stage 2 ``stream_model`` or the
-        ``stream_model_mm`` used inside a Stage 3/4 ``ComponentMixtureModel``
-        (the CMD term's fitted parameters are what matter, not which mixture
-        it's embedded in).
+    stream_model : thalweg.ModelComponent
+        A stream component with a CMD term (built with ``stream_isochrone=``),
+        either the Stage 2 stream model or the one inside a Stage 3/4 mixture.
     stream_params : dict
-        The stream component's own (expanded) fitted parameters -- e.g.
-        Stage 2's ``stream_params``, or Stage 3/4's ``full_params["stream"]``
-        (see ``run_full_gd1_model.get_svi_params``).
+        The stream component's nested fitted parameters, e.g. Stage 2's
+        ``stream_params`` or ``full_params["stream"]``.
     data : dict
-        Must contain "phi1", "bp_rp", "phot_g_mean_mag", aligned with
-        whatever ``membership_probs`` was computed on (e.g. ``stream_data``
-        for a Stage 2 fit, or ``run_data`` for a Stage 3/4 joint fit).
-    membership_probs : array, optional
-        Per-star probability of stream membership, e.g.
-        ``compute_membership_probs(mm, run_data, run_data_err, full_params)["stream"]``.
-        If given: colors the panel-1 CMD scatter, and restricts panel 3 to
-        likely members (``membership_probs > 0.5``). If omitted, all input
-        data is treated as the sample to plot/compare (appropriate for a
-        Stage 2 standalone fit, where ``data`` is already stream-only).
-    phi1_vals : array, optional
-        phi1 values (deg) at which to overplot the shifted isochrone ridge
-        line. Defaults to ``n_track_phi1`` evenly-spaced percentiles (5th-
-        95th) of ``data["phi1"]``.
-    n_flow_samples : int
-        Max number of ``IsochroneCMD`` samples to draw for panel 3 (capped
-        for plotting speed; doesn't affect panels 1-2).
+        Must contain ``"phi1"`` and the two magnitude columns of
+        ``initialize_stream.CMD_COORD``, aligned with ``membership_probs``.
+    membership_probs : array_like, optional
+        Per-star stream membership probability. If given, it colours panel 1
+        and restricts panel 3 to ``p > 0.5``; otherwise all of ``data`` is
+        used (right for a Stage 2 fit, whose data are stream-only).
+    phi1_vals : array_like, optional
+        phi1 (deg) at which to draw the shifted ridge line. Default
+        ``n_track_phi1`` percentiles (5th to 95th) of ``data["phi1"]``.
+    n_track_phi1 : int, optional
+        Number of default ridge lines. Default 5.
+    n_flow_samples : int, optional
+        Largest number of ``IsochroneCMD`` samples drawn for panel 3. Default
+        3000.
+    flow_sample_key : jax.Array, optional
+        PRNG key for the samples. Default ``PRNGKey(0)``.
+    cmap, track_cmap : str, optional
+        Colour maps for the membership colouring and the ridge lines.
+    figsize : tuple of float, optional
+        Figure size. Default (15, 4.2).
 
     Returns
     -------
-    fig, axes
+    fig : matplotlib.figure.Figure
+    axes : numpy.ndarray of matplotlib.axes.Axes
+
+    Raises
+    ------
+    ValueError
+        If ``stream_model`` has no CMD term.
     """
     if init_stream.CMD_COORD not in stream_model.coord_distributions:
         msg = (

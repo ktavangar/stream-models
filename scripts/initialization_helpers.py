@@ -1,3 +1,12 @@
+"""Starting values for the background component, and plots to check them.
+
+The background's phi1 density is an ``IndependentGMM`` with components fixed
+at the knots, and its kinematic coordinates (pm1, pm2, rv) are per-knot
+truncated-normal mixtures. The functions here fit those pieces to the data
+directly (maximum likelihood with optax, several restarts), fix the component
+labelling across knots, and draw diagnostics that separate a bad per-knot fit
+from a phi1 selection effect.
+"""
 import itertools
 
 import jax
@@ -16,22 +25,45 @@ def fit_phi1_scales_weights(
     phi1_data, knots, low, high,
     n_steps=3000, lr=1e-1, n_restarts=10, seed=0,
 ):
-    """MLE fit of per-knot scales + mixing weights for phi1's IndependentGMM,
-    with component locations FIXED at the knot positions (mirrors the actual
-    model -- loc is not a free parameter for phi1). Uses the real IndependentGMM
-    log_prob as the objective, so truncation at low/high is handled correctly.
+    """Fit the per-knot scales and mixing weights of the phi1 ``IndependentGMM``.
 
-    Initialization is data-informed: each knot's starting weight comes from the
-    fraction of `phi1_data` closer to it than to any other knot, and each
-    knot's starting scale comes from the local std of the data in a window
-    around it (falling back to the prior's default scale if a knot has too
-    few nearby points). This matters a lot once `knots` is dense enough to
-    resolve real structure in the phi1 density (e.g. tightening phi1's knot
-    spacing below other coordinates' spacing to fix a mismatched
-    (phi1, y) 2D diagnostic): with many components all competing for
-    probability mass through one joint softmax, a flat/uninformed start can
-    leave some components stuck at ~zero weight in a real local optimum
-    instead of tracking the data.
+    Maximum likelihood with the component locations fixed at the knots (as in the
+    model, where loc is not a free parameter for phi1). The objective is the
+    thalweg ``IndependentGMM`` log density, so the truncation at ``low``/``high``
+    is exact.
+
+    The start is data-informed: each knot's weight is the fraction of the data
+    closer to it than to any other knot, and each scale is the local standard
+    deviation within 0.75 knot spacings (the prior default, half a spacing, if
+    fewer than 10 stars are near). This matters once the knots are dense enough
+    to resolve structure: with many components sharing one softmax, a flat start
+    can leave some stuck at zero weight. Each restart jitters this start.
+
+    Parameters
+    ----------
+    phi1_data : array_like
+        phi1 of the background stars.
+    knots : array_like
+        Knot (component) locations.
+    low, high : float
+        Truncation limits (the phi1 range).
+    n_steps : int, optional
+        Adam steps per restart. Default 3000.
+    lr : float, optional
+        Learning rate. Default 0.1.
+    n_restarts : int, optional
+        Number of jittered restarts; the lowest final loss wins. Default 10.
+    seed : int, optional
+        PRNG seed. Default 0.
+
+    Returns
+    -------
+    scales : jax.Array
+        Per-knot scales (at least 0.1 knot spacing, the prior bound).
+    weights : jax.Array
+        Mixing weights (sum to 1).
+    loss_curve : jax.Array
+        Negative mean log-likelihood per step of the best restart.
     """
     x = jnp.asarray(phi1_data).reshape(-1)
     knots = jnp.asarray(knots)
@@ -101,8 +133,35 @@ def fit_phi1_scales_weights(
     return scales, weights, best_loss_curve
 
 def fit_truncated_mixture_fixed_loc(x, loc, low, high, n_steps=3000, lr=1e-1, n_restarts=3, seed=0):
-    """Same as fit_truncated_mixture, but with component locations fixed
-    (e.g., at your phi1 knot positions) instead of learned."""
+    """Fit a truncated-normal mixture with the component locations fixed.
+
+    Same as `fit_truncated_mixture`, but the locations are given (e.g. the phi1
+    knots) and only the scales and weights are fit.
+
+    Parameters
+    ----------
+    x : array_like
+        Data.
+    loc : array_like
+        Fixed component locations.
+    low, high : float
+        Truncation limits.
+    n_steps : int, optional
+        Adam steps per restart. Default 3000.
+    lr : float, optional
+        Learning rate. Default 0.1.
+    n_restarts : int, optional
+        Number of random restarts. Default 3.
+    seed : int, optional
+        PRNG seed. Default 0.
+
+    Returns
+    -------
+    scale : jax.Array
+        Component scales, in the order of ``loc``.
+    weights : jax.Array
+        Mixing weights.
+    """
     x = jnp.asarray(x).reshape(-1)
     loc = jnp.asarray(loc).reshape(-1)
     n_mix = loc.shape[0]
@@ -147,6 +206,42 @@ def fit_truncated_mixture_fixed_loc(x, loc, low, high, n_steps=3000, lr=1e-1, n_
     return scale, weights
 
 def fit_truncated_mixture(x, low, high, n_mix, n_steps=1000, lr=5e-2, n_restarts=20, seed=0):
+    """Fit a 1D truncated-normal mixture by maximum likelihood.
+
+    Used per knot for the background kinematics. The components are returned in
+    whatever order the optimizer found; `relabel_by_loc_continuity` makes the
+    labelling consistent across knots afterwards.
+
+    Parameters
+    ----------
+    x : array_like
+        Data (e.g. pm1 of the stars near one knot).
+    low, high : float
+        Truncation limits.
+    n_mix : int
+        Number of components.
+    n_steps : int, optional
+        Adam steps per restart. Default 1000.
+    lr : float, optional
+        Learning rate. Default 0.05.
+    n_restarts : int, optional
+        Number of random restarts; NaN restarts are ignored. Default 20.
+    seed : int, optional
+        PRNG seed. Default 0.
+
+    Returns
+    -------
+    loc, scale, weights : jax.Array
+        Component parameters (unsorted). Scales are at least 1% of the data
+        range.
+    loss_curve : jax.Array
+        Negative mean log-likelihood per step of the best restart.
+
+    Raises
+    ------
+    RuntimeError
+        If every restart gives NaN.
+    """
     x = jnp.asarray(x).reshape(-1)
     min_scale = 0.01 * (x.max() - x.min())  # tie the floor to the data's own scale, not a flat 1e-3
 
@@ -206,17 +301,24 @@ def fit_truncated_mixture(x, low, high, n_mix, n_steps=1000, lr=5e-2, n_restarts
 
 
 def relabel_by_loc_continuity(loc_vals, scale_vals, weights):
-    """
-    loc_vals, scale_vals, weights: arrays of shape (n_mix, n_knots), each column
-    an independent per-knot `fit_truncated_mixture` result in ARBITRARY
-    (whatever the optimizer happened to converge to) component order.
+    """Make the mixture-component labels consistent from knot to knot.
 
-    Returns re-labeled (loc_vals, scale_vals, weights) where, going knot to
-    knot, components are permuted to keep `loc` as continuous as possible --
-    i.e. this answers "which physical population is which" using loc. This
-    assumes `ordered_scales=False` (components identified by loc, not a forced
-    scale ordering) -- the returned scale_vals is the actual sigma and can be
-    assigned to bkg_init_params directly, no further transform needed.
+    Each column of the inputs is an independent per-knot `fit_truncated_mixture`
+    result in arbitrary component order. Going knot to knot, the components are
+    permuted to keep ``loc`` as continuous as possible (the first knot is sorted
+    by loc). This assumes ``ordered_scales=False`` in the model (components
+    identified by loc), so the returned scales are the actual sigmas and can be
+    used as starting values directly.
+
+    Parameters
+    ----------
+    loc_vals, scale_vals, weights : array_like
+        Arrays of shape ``(n_mix, n_knots)``.
+
+    Returns
+    -------
+    loc_vals, scale_vals, weights : numpy.ndarray
+        The relabelled arrays, same shape.
     """
     loc_vals = np.asarray(loc_vals)
     scale_vals = np.asarray(scale_vals)
@@ -251,25 +353,28 @@ def relabel_by_loc_continuity(loc_vals, scale_vals, weights):
 
 
 def invert_ordered_scales(scale_vals):
-    """
-    NOTE: not needed for the current setup, where `ordered_scales=False` in
-    coord_parameters (see initialize_stream.py) and components are identified
-    by loc via `relabel_by_loc_continuity` instead. Kept here in case
-    ordered_scales=True is ever revisited.
+    """Convert actual scales to the increments of an ``ordered_scales=True`` mixture.
 
-    scale_vals: array of shape (n_mix, n_knots), the ACTUAL (physical) sigma at
-    each knot, in whatever component order you've settled on (e.g. the output
-    of `relabel_by_loc_continuity`). Returns the raw quadrature increments that
-    TruncatedNormal1DSplineMixture's `ordered_scales=True` transform expects,
-    so that it reconstructs exactly these actual scales.
+    Not needed for the current setup, where ``ordered_scales=False`` (see
+    ``initialize_stream.py``) and components are identified by loc with
+    `relabel_by_loc_continuity`. Kept in case ``ordered_scales=True`` is used
+    again.
 
-    This assumes scale_vals[:, j] is ascending in the component axis for each
-    knot j. Where that's not quite true -- e.g. right at a genuine crossing,
-    where prioritizing loc continuity means the two components are briefly out
-    of scale order -- the `maximum(..., 0)` clip makes the reconstruction
-    collapse the two components to (nearly) equal width at that knot instead
-    of erroring, which is a reasonable approximation given they really are
-    close to equal there.
+    ``TruncatedNormal1DSplineMixture(ordered_scales=True)`` builds each scale as
+    the quadrature sum of the previous scale and a positive increment. This returns
+    the increments that reproduce ``scale_vals``. Where the scales are not
+    ascending at a knot (e.g. at a crossing), the increment is clipped to 0, so the
+    two components get (nearly) equal widths there.
+
+    Parameters
+    ----------
+    scale_vals : array_like
+        Actual scales, shape ``(n_mix, n_knots)``, ascending along axis 0.
+
+    Returns
+    -------
+    numpy.ndarray
+        Raw increments, same shape.
     """
     scale_vals = np.asarray(scale_vals)
     raw = np.concatenate(
@@ -284,6 +389,36 @@ def invert_ordered_scales(scale_vals):
 
 def plot_knot_mixture_fits(coord_name, bkg_model, bkg_data_, N_MIXTURE, bkg_init_params,
                             ncols=5, figsize_per_ax=(3, 4), n_grid=500):
+    """Plot the starting per-knot mixture of one coordinate against the data.
+
+    One panel per knot: the histogram of the stars within 2 deg of the knot in
+    phi1, each component (dashed) and their sum.
+
+    Parameters
+    ----------
+    coord_name : str
+        Coordinate (e.g. ``"pm1"``).
+    bkg_model : thalweg.ModelComponent
+        The background component (for the knots and limits).
+    bkg_data_ : astropy.table.Table or dict
+        Background data with ``phi1`` and ``coord_name`` columns.
+    N_MIXTURE : int
+        Number of mixture components.
+    bkg_init_params : dict
+        Nested starting values with ``loc_vals``, ``scale_vals`` and
+        ``mixing_vals`` (log weights) for ``coord_name``.
+    ncols : int, optional
+        Panels per row. Default 5.
+    figsize_per_ax : tuple of float, optional
+        Size of each panel in inches. Default (3, 4).
+    n_grid : int, optional
+        Grid points for the curves. Default 500.
+
+    Returns
+    -------
+    fig : matplotlib.figure.Figure
+    axes : numpy.ndarray of matplotlib.axes.Axes
+    """
     low = float(bkg_model.coord_parameters[coord_name]["low"])
     high = float(bkg_model.coord_parameters[coord_name]["high"])
     knots = jnp.asarray(bkg_model.coord_parameters[coord_name]["knots"]).flatten()
@@ -334,18 +469,31 @@ def plot_knot_mixture_fits(coord_name, bkg_model, bkg_data_, N_MIXTURE, bkg_init
 
 
 def plot_phi1_marginal_fit(bkg_model, bkg_data, bkg_init_params, n_grid=1000, ax=None):
-    """Quick sanity check for phi1's IndependentGMM fit (from
-    fit_phi1_scales_weights): overlays the fitted p(phi1) curve -- built from
-    the exact same fixed knot locations, scales, and weights that
-    `bkg_model.make_dists(pars=bkg_init_params)["phi1"]` will use -- on top of
-    the actual phi1 data histogram, with each fixed component location marked.
+    """Plot the fitted phi1 ``IndependentGMM`` against the phi1 histogram.
 
-    Run this right after fitting phi1's scales/weights (before moving on to
-    pm1/pm2/rv). A mismatch here silently corrupts every downstream 2D
-    (phi1, y) diagnostic even when y's own per-knot fit is perfect: recall
-    `evaluate_on_2d_grids` builds ln_p(phi1, y) = ln_p(phi1) + ln_p(y | phi1),
-    so a bad phi1 marginal shows up as a wrong-looking 2D plot at *every*
-    phi1 slice, including exactly at y's knots.
+    The curve uses the same fixed knots, scales and weights that
+    ``bkg_model.make_dists(pars=bkg_init_params)["phi1"]`` uses, and each knot is
+    marked. Run it right after `fit_phi1_scales_weights`: every 2D (phi1, y)
+    diagnostic is ln p(phi1) + ln p(y | phi1), so a wrong phi1 marginal makes
+    every phi1 slice look wrong even when y's own fit is fine.
+
+    Parameters
+    ----------
+    bkg_model : thalweg.ModelComponent
+        The background component.
+    bkg_data : dict or astropy.table.Table
+        Background data with ``phi1``.
+    bkg_init_params : dict
+        Nested parameters with ``phi1`` ``scales`` and ``mixing_distribution``.
+    n_grid : int, optional
+        Grid points for the curve. Default 1000.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on.
+
+    Returns
+    -------
+    fig : matplotlib.figure.Figure
+    ax : matplotlib.axes.Axes
     """
     low = float(jnp.asarray(bkg_model.coord_parameters["phi1"]["low"]).flatten()[0])
     high = float(jnp.asarray(bkg_model.coord_parameters["phi1"]["high"]).flatten()[0])
@@ -386,21 +534,31 @@ def plot_phi1_marginal_fit(bkg_model, bkg_data, bkg_init_params, n_grid=1000, ax
 
 def check_phi1_selection_effects(bkg_model, bkg_data, coord_names=("pm1", "pm2", "radial_velocity"),
                                   n_bins=60):
-    """Check whether phi1's marginal fit (on *all* background stars) is even
-    the right thing to compare against a given coordinate's 2D residual plot.
+    """Compare the phi1 distribution of all stars with that of stars measured in y.
 
-    `fit_phi1_scales_weights` fits p(phi1) to the full background sample,
-    including stars with no measured pm1/pm2/radial_velocity -- correct under
-    a "missingness doesn't depend on phi1" (MAR) assumption, since that's the
-    same population `bkg_model`'s phi1 sample site is scored against during
-    SVI. But `plot_residual_projections`'s (phi1, y) panels compare the model
-    against a data histogram restricted to *y*-valid stars only (it has no
-    choice -- you can't histogram a missing value). If measurability of y
-    isn't actually uniform in phi1, those are two different populations, and
-    the panel will show a mismatch that has nothing to do with the quality of
-    y's own per-knot fit. This overlays the two phi1 distributions (all stars
-    vs. y-valid-only) for each coordinate so you can see directly whether/
-    where that's happening, before chasing it as a fitting problem.
+    `fit_phi1_scales_weights` fits p(phi1) to all background stars, including
+    those without pm1/pm2/rv. That is correct if missingness does not depend on
+    phi1, since SVI scores the phi1 site against the same population. But the
+    (phi1, y) residual panels can only histogram stars with a measured y. If the
+    measured fraction varies with phi1, those panels show a mismatch unrelated to
+    the quality of y's fit. This overlays the two phi1 distributions for each
+    coordinate, to check that before chasing a fitting problem.
+
+    Parameters
+    ----------
+    bkg_model : thalweg.ModelComponent
+        The background component (for the phi1 limits).
+    bkg_data : dict
+        Background data in the ragged format (``<coord>_phi1`` arrays).
+    coord_names : sequence of str, optional
+        Coordinates to check. Default ``("pm1", "pm2", "radial_velocity")``.
+    n_bins : int, optional
+        Number of phi1 bins. Default 60.
+
+    Returns
+    -------
+    fig : matplotlib.figure.Figure
+    axes : numpy.ndarray of matplotlib.axes.Axes
     """
     low = float(jnp.asarray(bkg_model.coord_parameters["phi1"]["low"]).flatten()[0])
     high = float(jnp.asarray(bkg_model.coord_parameters["phi1"]["high"]).flatten()[0])
@@ -434,23 +592,40 @@ def check_phi1_selection_effects(bkg_model, bkg_data, coord_names=("pm1", "pm2",
 
 def plot_shape_only_residual(coord_name, bkg_model, bkg_data, bkg_init_params, plot_grids,
                               ax=None, smooth=1.0, pcolormesh_kwargs=None):
-    """A (phi1, coord_name) residual plot that sidesteps the phi1-marginal /
-    selection-function issue entirely.
+    """Plot a column-normalized (phi1, coord) residual for one component.
 
-    `bkg_model.plot_residual_projections` compares the *full* model density
-    exp(ln_p(phi1) + ln_p(coord_name | phi1)) -- scaled by the total data
-    count -- against a plain 2D histogram. If coord_name's measurability
-    isn't uniform in phi1 (see `check_phi1_selection_effects`), that
-    comparison conflates two separate questions: "is phi1's shared marginal
-    right for this subset" and "is p(coord_name | phi1)'s shape right".
+    ``plot_residual_projections`` compares the full model density, scaled by the
+    data count, with a 2D histogram. If the coordinate's measurability varies with
+    phi1 (see `check_phi1_selection_effects`), that mixes two questions: whether
+    the phi1 marginal is right for this subset, and whether the shape of
+    p(coord | phi1) is right. Here both model and data are normalized so each phi1
+    column integrates to 1, which removes the phi1 marginal and the selection and
+    leaves only the conditional shape (what `plot_knot_mixture_fits` checks at the
+    knots), continuously in phi1.
 
-    This instead column-normalizes both the model and the data so every phi1
-    bin integrates to 1 in coord_name on both sides, which cancels out
-    whatever phi1's marginal/selection function looks like and isolates
-    exactly the thing `plot_knot_mixture_fits` already checks at the knots --
-    now shown continuously across all of phi1, in the same 2D view as the
-    standard residual plot. Use this in place of plot_residual_projections
-    while sanity-checking pm1/pm2/radial_velocity initialization.
+    Parameters
+    ----------
+    coord_name : str
+        Coordinate to plot against phi1.
+    bkg_model : thalweg.ModelComponent
+        The component.
+    bkg_data : dict
+        Data in the ragged format.
+    bkg_init_params : dict
+        Nested parameters of ``bkg_model``.
+    plot_grids : dict
+        Bin edges for ``"phi1"`` and ``coord_name``.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on.
+    smooth : float or None, optional
+        Gaussian smoothing (in bins) of the residual. Default 1.
+    pcolormesh_kwargs : dict, optional
+        Passed to ``pcolormesh``.
+
+    Returns
+    -------
+    fig : matplotlib.figure.Figure
+    ax : matplotlib.axes.Axes
     """
     from scipy.ndimage import gaussian_filter
 
@@ -506,29 +681,38 @@ def plot_shape_only_residual(coord_name, bkg_model, bkg_data, bkg_init_params, p
 
 def plot_shape_only_residual_mixture(coord_name, mixture_model, data, pars, plot_grids,
                                       ax=None, smooth=1.0, pcolormesh_kwargs=None):
-    """`ComponentMixtureModel`-aware version of `plot_shape_only_residual`, for
-    checking a joint (e.g. background+stream, `stream_bkg_mm`) fit by eye
-    without the phi1-marginal/selection-function confound described in
-    `plot_shape_only_residual`'s docstring -- most relevant for pm1/pm2/
-    radial_velocity, which are ragged the same way in `run_data` as they were
-    in `bkg_data`, but works for any coordinate (e.g. phi2).
+    """Plot a column-normalized (phi1, coord) residual for a mixture model.
 
-    Unlike the single-component version, this doesn't need to separately
-    combine each component's conditional shape by hand: `evaluate_on_2d_grids`
-    already returns the properly mixture-weighted *joint* ln p(phi1,
-    coord_name) (each component's own phi1 density and its `mixture-probs`
-    weight are both already folded in -- see `ComponentMixtureModel.
-    evaluate_on_2d_grids`). Column-normalizing that joint density (so each
-    phi1 bin integrates to 1 over coord_name) gives exactly the mixture's
-    conditional p(coord_name | phi1) shape, which is the same quantity
-    `plot_shape_only_residual` isolates for a single component -- so the
-    comparison to the (also column-normalized) data histogram cancels out
-    phi1's marginal/selection function here too.
+    The ``ComponentMixtureModel`` version of `plot_shape_only_residual`, e.g. for
+    the Stage 3 background + stream fit. ``evaluate_on_2d_grids`` already returns
+    the mixture-weighted joint ln p(phi1, coord); normalizing each phi1 column
+    gives the mixture's conditional p(coord | phi1), which is compared with the
+    column-normalized data histogram.
 
-    `pars` can be a packed (flat) params dict (e.g. `packed_params`, used to
-    seed SVI) or an already-expanded/unpacked one (e.g. `no_off_params`,
-    `full_params`) -- `evaluate_on_2d_grids` auto-detects and expands packed
-    params for you.
+    Parameters
+    ----------
+    coord_name : str
+        Coordinate to plot against phi1.
+    mixture_model : thalweg.ComponentMixtureModel
+        The mixture.
+    data : dict
+        Data in the ragged format.
+    pars : dict
+        Packed (flat) or nested parameters; ``evaluate_on_2d_grids`` expands
+        packed parameters itself.
+    plot_grids : dict
+        Bin edges for ``"phi1"`` and ``coord_name``.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on.
+    smooth : float or None, optional
+        Gaussian smoothing (in bins) of the residual. Default 1.
+    pcolormesh_kwargs : dict, optional
+        Passed to ``pcolormesh``.
+
+    Returns
+    -------
+    fig : matplotlib.figure.Figure
+    ax : matplotlib.axes.Axes
     """
     from scipy.ndimage import gaussian_filter
 

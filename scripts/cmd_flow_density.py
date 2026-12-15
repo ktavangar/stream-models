@@ -1,20 +1,18 @@
-"""
-Wraps a pretrained color-magnitude (CMD) normalizing flow (see
-``pretrain_bkg_cmd_flow.py``) for direct use as a coordinate distribution in a
-``thalweg.ModelComponent``, operating on raw (unstandardized) data.
+"""Pretrained background CMD flow as a coordinate distribution on raw data.
 
-``pretrain_bkg_cmd_flow.py`` trains ``FlowDensity`` (from
-``thalweg.distributions``) on *standardized* (zero mean, unit
-variance) color/magnitude/phi1 values, for numerical stability during
-training. ``CalibratedFlowDensity`` below composes that ``FlowDensity`` with
-the saved standardization statistics so it can be constructed and called
-directly on raw (BP-RP, G) values and raw phi1, like every other coordinate
-distribution in this codebase. It also applies the log-Jacobian correction
-for the standardization, so the returned log-density is on the same physical
-scale (mag^-1 dex^-1) as if the flow had been fit directly to raw data --
-this matters because the mixture model combines this term additively (in log
-space) with the other, already-physical-unit coordinate terms (pm1, pm2, rv,
-...) when computing each star's relative membership probability.
+``pretrain_bkg_cmd_flow.py`` trains a ``thalweg.distributions.FlowDensity`` on
+*standardized* (zero mean, unit variance) colour/magnitude/phi1 values, for
+numerical stability. `CalibratedFlowDensity` composes that flow with the saved
+standardization statistics, so it can be built and evaluated directly on raw
+magnitudes and raw phi1, like every other coordinate distribution in a
+``thalweg.ModelComponent``. It also applies the log-Jacobian of the
+standardization, so the log-density is in physical units (mag^-2), as if the
+flow had been fit to raw data. This matters because the mixture likelihood adds
+this term (in log space) to the other, physical-unit coordinate terms (pm1, pm2,
+rv, ...) when it compares components.
+
+`FrozenLogProb` replaces the flow during SVI by its precomputed per-star
+log-densities, which are constant over the fit.
 """
 
 from __future__ import annotations
@@ -29,33 +27,33 @@ from thalweg.distributions import FlowDensity
 
 
 class CalibratedFlowDensity(dist.Distribution):
-    """
-    A ``FlowDensity`` wrapped with affine standardization of both the modeled
-    (event) variable and the conditioning variable, so it can be used
-    directly on raw-unit data.
+    """A ``FlowDensity`` with affine standardization of its event and conditioning variables.
 
-    Follows the same conditioning convention as the rest of this codebase's
-    distributions (e.g. ``NormalSpline``, ``FlowDensity``): ``x`` is fixed at
-    construction time but can be overridden by passing a new ``x`` to
-    ``.log_prob()`` / ``.sample()``.
+    The flow was trained on standardized inputs; this wrapper standardizes raw
+    inputs on the way in, un-standardizes samples on the way out and subtracts
+    the log-Jacobian, so it can be used directly on raw-unit data. It follows the
+    conditioning convention of the thalweg distributions (e.g. ``NormalSpline``,
+    ``FlowDensity``): ``x`` is fixed at construction but can be overridden by
+    passing ``x`` to `log_prob` or `sample`.
 
     Parameters
     ----------
-    flow
-        A ``flowjax`` distribution trained on standardized inputs (see
+    flow : flowjax.distributions.AbstractDistribution
+        Conditional flow trained on standardized inputs (see
         ``pretrain_bkg_cmd_flow.py``).
-    norm_stats
-        Dictionary as saved by ``pretrain_bkg_cmd_flow.save_flow`` (in
-        ``<out>_meta.json``), i.e.
-        ``{"bp_rp": {"mean": ..., "std": ...}, "phot_g_mean_mag": {...}, "phi1": {...}}``.
-    x
-        Raw (unstandardized) conditioning array, e.g. phi1 in degrees.
-    event_columns
-        Names (keys into ``norm_stats``) of the modeled event dimensions, in
-        the same order as the flow's event axis. Defaults to
-        ``("bp_rp", "phot_g_mean_mag")``, matching ``pretrain_bkg_cmd_flow``.
-    cond_column
-        Name (key into ``norm_stats``) of the conditioning variable.
+    norm_stats : dict of str to dict
+        Standardization statistics as saved by ``pretrain_bkg_cmd_flow.save_flow``
+        (in ``<prefix>_meta.json``): ``{column: {"mean": float, "std": float}}``
+        for every event column and for the conditioning column.
+    x : array_like, optional
+        Raw (unstandardized) conditioning values, e.g. phi1 in degrees.
+    event_columns : tuple of str, optional
+        Keys of ``norm_stats`` for the modeled event dimensions, in the order of
+        the flow's event axis. Default ``("g_0", "r_0")``.
+    cond_column : str, optional
+        Key of ``norm_stats`` for the conditioning variable. Default ``"phi1"``.
+    validate_args : bool, optional
+        Passed to `numpyro.distributions.Distribution`.
     """
 
     def __init__(
@@ -96,13 +94,42 @@ class CalibratedFlowDensity(dist.Distribution):
         sample_shape: Any = (),
         x: ArrayLike | None = None,
     ) -> jax.Array | Any:
-        """Draws raw-unit (magnitude, magnitude) samples from the flow."""
+        """Draw raw-unit (magnitude, magnitude) samples from the flow.
+
+        Parameters
+        ----------
+        key : jax.Array
+            PRNG key.
+        sample_shape : tuple, optional
+            Shape of the sample batch.
+        x : array_like, optional
+            Raw conditioning values; defaults to the ``x`` given at construction.
+
+        Returns
+        -------
+        jax.Array
+            Samples in raw units, last axis ordered as ``event_columns``.
+        """
         x_std = None if x is None else self._standardize_cond(jnp.asarray(x))
         std_sample = self._flow_density.sample(key, sample_shape=sample_shape, x=x_std)
         return std_sample * self._scale + self._loc
 
     def log_prob(self, value: ArrayLike, x: ArrayLike | None = None) -> jax.Array | Any:
-        """Evaluates the log probability density for raw-unit (magnitude, magnitude) values."""
+        """Log density of raw-unit (magnitude, magnitude) values.
+
+        Parameters
+        ----------
+        value : array_like
+            Raw event values, last axis ordered as ``event_columns``.
+        x : array_like, optional
+            Raw conditioning values; defaults to the ``x`` given at construction.
+
+        Returns
+        -------
+        jax.Array
+            Log density in raw units (the standardization log-Jacobian is
+            subtracted).
+        """
         value = jnp.asarray(value)
         std_value = (value - self._loc) / self._scale
         x_std = None if x is None else self._standardize_cond(jnp.asarray(x))
@@ -110,51 +137,39 @@ class CalibratedFlowDensity(dist.Distribution):
 
     @property
     def support(self):
+        """Support of the wrapped flow."""
         return self._flow_density.support
 
 
 class FrozenLogProb(dist.Distribution):
-    """
-    A stand-in distribution that returns precomputed, fixed log-probabilities
-    for a fixed set of observations, instead of recomputing them from a
-    (possibly expensive) underlying density every time ``log_prob`` is
-    called.
+    """Distribution that returns fixed, precomputed log-probabilities.
 
-    This is only exact -- not an approximation -- when neither the
-    underlying distribution's parameters nor the observed values it's being
-    evaluated at ever change across calls. That's the case for
-    ``CalibratedFlowDensity`` as used for the background's CMD term
-    throughout this pipeline: the pretrained flow weights are frozen, ``x``
-    is bound to fixed per-star ``phi1`` data (not a ``numpyro.sample``d
-    value -- see ``make_bkg_model_component``, which does not attach any
-    learnable ``dm_offset``/``color_offset``-style nuisance parameters to
-    the background CMD term, unlike the stream's ``IsochroneCMD``), and the
-    observed (g0, r0) values are the same fixed data every SVI step and
-    every particle. So its ``log_prob`` is a constant `(N,)` array for the
-    whole SVI run, and evaluating the flow's forward pass (an 8-layer
-    masked-autoregressive spline flow) once, up front, instead of every
-    single step, removes essentially all of its computational cost from
-    fitting without changing the loss/ELBO at all.
+    Used in place of an expensive density whose value per star never changes
+    during a fit. This is exact, not an approximation, when neither the density's
+    parameters nor the values it is evaluated at change between calls. That holds
+    for the background CMD term: the flow weights are frozen, ``x`` is the fixed
+    per-star phi1 (not a sampled value; ``make_bkg_model_component`` attaches no
+    learnable offsets to the background CMD term, unlike the stream's
+    ``IsochroneCMD``), and the observed (g0, r0) are the same data at every step
+    and particle. Evaluating the flow once, before SVI, removes its cost from the
+    fit without changing the ELBO.
 
-    Note: ``sample`` is intentionally not implemented (there's no underlying
-    generative model to draw new samples from here). Anywhere that needs to
-    *sample* from the background CMD flow (e.g. diagnostic CMD plots) should
-    construct and use a real ``CalibratedFlowDensity`` directly, rather than
-    pulling it from a model component that's been swapped over to use this
-    class for fitting.
+    ``sample`` is not implemented: there is no generative model behind the
+    stored values. Code that needs samples from the background CMD flow (e.g.
+    diagnostic CMD plots) should build a `CalibratedFlowDensity`.
 
     Parameters
     ----------
-    log_probs
-        Precomputed array of log-probabilities, one per observation, e.g.
-        ``CalibratedFlowDensity(...).log_prob(value)`` computed once outside
-        the SVI loop.
-    event_shape
-        Event shape of the original (wrapped) distribution -- e.g. ``(2,)``
-        for a joint (mag1, mag2) CMD term. Only used for bookkeeping
-        (``ConcatenatedDistributions`` inspects ``event_shape`` to figure out
-        how many columns of the joint data to slice out for this term); the
-        actual values passed to ``log_prob`` are ignored.
+    log_probs : array_like
+        Precomputed log-probabilities, one per observation, e.g.
+        ``CalibratedFlowDensity(...).log_prob(value)``.
+    event_shape : tuple of int, optional
+        Event shape of the distribution being replaced, e.g. ``(2,)`` for a
+        joint (mag1, mag2) CMD term. Only used for bookkeeping:
+        ``ConcatenatedDistributions`` reads it to know how many data columns
+        belong to this term. Default ``(2,)``.
+    validate_args : bool, optional
+        Passed to `numpyro.distributions.Distribution`.
     """
 
     def __init__(
@@ -171,9 +186,23 @@ class FrozenLogProb(dist.Distribution):
         )
 
     def log_prob(self, value: ArrayLike, x: ArrayLike | None = None) -> jax.Array | Any:
-        """Ignores ``value``/``x`` entirely and returns the precomputed array."""
+        """Return the precomputed log-probabilities.
+
+        Parameters
+        ----------
+        value : array_like
+            Ignored.
+        x : array_like, optional
+            Ignored.
+
+        Returns
+        -------
+        jax.Array
+            The ``log_probs`` given at construction.
+        """
         return self._log_probs
 
     @property
     def support(self):
+        """Real vectors (the stored values are not checked against data)."""
         return dist.constraints.real_vector
